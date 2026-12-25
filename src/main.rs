@@ -1,10 +1,12 @@
 mod config;
 mod core;
+mod debug;
 mod i18n;
 mod providers;
 mod ui;
 
 fn main() -> std::io::Result<()> {
+    debug::log(format_args!("debug enabled"));
     let config = config::Config::load().unwrap_or_else(|error| {
         let lang = i18n::Language::default();
         eprintln!(

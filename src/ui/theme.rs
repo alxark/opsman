@@ -15,6 +15,8 @@ pub(super) struct Palette {
     pub hover: Rgba,
     pub selection: Rgba,
     pub selected_text: Rgba,
+    pub switch_off: Rgba,
+    pub switch_on: Rgba,
     pub error: Rgba,
 }
 
@@ -34,6 +36,8 @@ impl Palette {
                 hover: rgb(0xeceff4),
                 selection: rgb(0xe1ebff),
                 selected_text: rgb(0x1847a2),
+                switch_off: rgb(0x748094),
+                switch_on: rgb(0x16894a),
                 error: rgb(0xb42318),
             },
             Theme::Dark => Self {
@@ -49,6 +53,8 @@ impl Palette {
                 hover: rgb(0x253144),
                 selection: rgb(0x203e6b),
                 selected_text: rgb(0xd0e3ff),
+                switch_off: rgb(0x7d8da5),
+                switch_on: rgb(0x24a574),
                 error: rgb(0xff9b91),
             },
         }

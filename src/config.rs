@@ -20,6 +20,7 @@ struct Appearance {
     theme: Option<Spanned<Theme>>,
     language: Option<Spanned<Language>>,
     layout: Option<Spanned<Layout>>,
+    tabs: Option<Spanned<Layout>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -38,11 +39,23 @@ pub enum Layout {
     Horizontal,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: Theme,
     pub language: Language,
     pub layout: Layout,
+    pub tabs: Layout,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            language: Language::default(),
+            layout: Layout::Vertical,
+            tabs: Layout::Horizontal,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +63,7 @@ pub enum Setting {
     Theme(Theme),
     Language(Language),
     Layout(Layout),
+    Tabs(Layout),
 }
 
 pub fn error_message(error: &io::Error) -> Text {
@@ -70,14 +84,16 @@ impl Config {
     }
 
     pub fn settings(&self) -> Settings {
+        let defaults = Settings::default();
         let Some(appearance) = &self.appearance else {
-            return Settings::default();
+            return defaults;
         };
         let a = &appearance.value;
         Settings {
-            theme: a.theme.as_ref().map(|t| t.value).unwrap_or_default(),
-            language: a.language.as_ref().map(|l| l.value).unwrap_or_default(),
-            layout: a.layout.as_ref().map(|l| l.value).unwrap_or_default(),
+            theme: a.theme.as_ref().map_or(defaults.theme, |t| t.value),
+            language: a.language.as_ref().map_or(defaults.language, |l| l.value),
+            layout: a.layout.as_ref().map_or(defaults.layout, |l| l.value),
+            tabs: a.tabs.as_ref().map_or(defaults.tabs, |t| t.value),
         }
     }
 
@@ -89,7 +105,7 @@ impl Config {
                 fs::create_dir_all(directory)?;
                 let mut file = fs::File::create_new(&path)?;
                 file.write_all(
-                    b"appearance:\n  theme: light\n  language: ru\n  layout: vertical\n",
+                    b"appearance:\n  theme: light\n  language: ru\n  layout: vertical\n  tabs: horizontal\n",
                 )?;
                 return Ok(Self::default());
             }
@@ -109,6 +125,7 @@ impl Setting {
             Self::Theme(theme) => settings.theme = theme,
             Self::Language(language) => settings.language = language,
             Self::Layout(layout) => settings.layout = layout,
+            Self::Tabs(tabs) => settings.tabs = tabs,
         }
     }
 
@@ -142,16 +159,18 @@ impl Setting {
                     .and_then(|a| a.value.language.as_ref())
                     .map(|v| v.referenced),
             ),
-            Self::Layout(layout) => (
-                "layout",
-                match layout {
+            Self::Layout(layout) | Self::Tabs(layout) => {
+                let (key, current) = if matches!(self, Self::Tabs(_)) {
+                    ("tabs", appearance.and_then(|a| a.value.tabs.as_ref()))
+                } else {
+                    ("layout", appearance.and_then(|a| a.value.layout.as_ref()))
+                };
+                let name = match layout {
                     Layout::Vertical => "vertical",
                     Layout::Horizontal => "horizontal",
-                },
-                appearance
-                    .and_then(|a| a.value.layout.as_ref())
-                    .map(|v| v.referenced),
-            ),
+                };
+                (key, name, current.map(|v| v.referenced))
+            }
         };
         // Edit only the parsed value, preserving comments and unrelated settings.
         let invalid = || io::Error::from(ErrorKind::InvalidData);
@@ -202,7 +221,7 @@ mod tests {
         assert_eq!(load(), Theme::Light);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "appearance:\n  theme: light\n  language: ru\n  layout: vertical\n"
+            "appearance:\n  theme: light\n  language: ru\n  layout: vertical\n  tabs: horizontal\n"
         );
         assert_eq!(load(), Theme::Light);
 
@@ -315,6 +334,28 @@ mod tests {
     }
 
     #[test]
+    fn tabs_default_to_horizontal_and_do_not_change_details_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("config.yaml");
+        fs::write(&path, "appearance:\n  layout: horizontal # keep\n").unwrap();
+        let load = || Config::load_from(dir).unwrap().settings();
+        let original = load();
+        assert_eq!(original.tabs, Layout::Horizontal);
+        Setting::Tabs(Layout::Vertical).save_in(dir).unwrap();
+        assert_eq!(
+            load(),
+            Settings {
+                tabs: Layout::Vertical,
+                ..original
+            }
+        );
+        Setting::Tabs(Layout::Horizontal).save_in(dir).unwrap();
+        assert_eq!(load(), original);
+        assert!(fs::read_to_string(path).unwrap().contains("# keep"));
+    }
+
+    #[test]
     fn invalid_config_is_not_overwritten() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.yaml");
@@ -323,6 +364,7 @@ mod tests {
             "appearance: {theme: unknown}",
             "appearance: {language: xx}",
             "appearance: {layout: diagonal}",
+            "appearance: {tabs: diagonal}",
         ] {
             fs::write(&path, invalid).unwrap();
             assert!(Config::load_from(temp.path()).is_err());

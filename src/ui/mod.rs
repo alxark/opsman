@@ -1,24 +1,32 @@
 mod details;
 mod filters;
+mod logs;
 mod sidebar;
 mod status_bar;
+mod tabs;
+mod text_view;
 mod theme;
 mod workspace;
+mod yaml;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui::{
     Bounds, Context, DragMoveEvent, Empty, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, Menu,
-    MenuItem, MouseButton, MouseDownEvent, Orientation, Pixels, PromptLevel, QuitMode, Role, Task,
+    MenuItem, MouseButton, MouseDownEvent, Orientation, Pixels, PromptLevel, QuitMode, Role,
     TaskExt, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 use tokio::{runtime::Handle, task::JoinHandle};
 
 use crate::config::{self, Layout, Setting, Settings, Theme};
-use crate::core::{Connection, Registry, ResourceKind, ResourceTable, Result, Session};
+use crate::core::{Connection, Registry, RequestTracker, Session};
 use crate::i18n::{self, Language, Text};
 use status_bar::StatusBar;
+use tabs::Tabs;
 use theme::Palette;
 
 actions!(
@@ -26,13 +34,16 @@ actions!(
     [
         Quit,
         CloseWindow,
+        CloseTab,
         ShowHelp,
         LightTheme,
         DarkTheme,
         Russian,
         English,
         VerticalLayout,
-        HorizontalLayout
+        HorizontalLayout,
+        VerticalTabs,
+        HorizontalTabs
     ]
 );
 
@@ -61,6 +72,14 @@ fn layout_menu(layout: Layout, lang: Language) -> Menu {
     ])
 }
 
+fn tabs_menu(tabs: Layout, lang: Language) -> Menu {
+    Menu::new(lang.get(i18n::TABS)).items([
+        MenuItem::action(lang.get(i18n::VERTICAL), VerticalTabs).checked(tabs == Layout::Vertical),
+        MenuItem::action(lang.get(i18n::HORIZONTAL), HorizontalTabs)
+            .checked(tabs == Layout::Horizontal),
+    ])
+}
+
 fn apply_settings(settings: Settings, cx: &mut gpui::App) -> Palette {
     let lang = settings.language;
     let colors = Palette::new(settings.theme);
@@ -68,12 +87,15 @@ fn apply_settings(settings: Settings, cx: &mut gpui::App) -> Palette {
     cx.set_window_appearance(Some(colors.appearance));
     cx.set_menus([
         Menu::new("Opsman").items([MenuItem::action(lang.get(i18n::QUIT), Quit)]),
-        Menu::new(lang.get(i18n::FILE))
-            .items([MenuItem::action(lang.get(i18n::CLOSE), CloseWindow)]),
+        Menu::new(lang.get(i18n::FILE)).items([
+            MenuItem::action(lang.get(i18n::CLOSE_TAB), CloseTab),
+            MenuItem::action(lang.get(i18n::CLOSE), CloseWindow),
+        ]),
         Menu::new(lang.get(i18n::VIEW)).items([
             MenuItem::submenu(theme_menu(settings.theme, lang)),
             MenuItem::submenu(language_menu(lang)),
             MenuItem::submenu(layout_menu(settings.layout, lang)),
+            MenuItem::submenu(tabs_menu(settings.tabs, lang)),
         ]),
         Menu::new(lang.get(i18n::HELP))
             .items([MenuItem::action(lang.get(i18n::HELP_TITLE), ShowHelp)]),
@@ -91,16 +113,8 @@ enum Status {
 struct Branch {
     connection: Connection,
     expanded: bool,
+    expanded_folders: HashSet<&'static str>,
     status: Status,
-}
-
-struct Selection {
-    index: usize,
-    kind: ResourceKind,
-    table: Option<Result<ResourceTable>>,
-    row: Option<usize>,
-    filters: filters::Filters,
-    _task: Task<()>,
 }
 
 fn header(colors: &Palette) -> gpui::Div {
@@ -117,6 +131,7 @@ fn header(colors: &Palette) -> gpui::Div {
 }
 
 const MIN_SIDEBAR: Pixels = px(200.0);
+const MIN_TABS: Pixels = px(164.0);
 const MIN_WORKSPACE: Pixels = px(360.0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,7 +143,8 @@ struct Column {
 
 #[derive(Clone, Copy)]
 enum Resize {
-    Sidebar,
+    Sidebar { tabs: Pixels },
+    Tabs { sidebar: Pixels },
     Column(Column),
 }
 
@@ -140,15 +156,29 @@ fn sidebar_width(requested: Pixels, viewport: Pixels) -> Pixels {
     requested.clamp(MIN_SIDEBAR, max_sidebar_width(viewport))
 }
 
+fn max_tabs_width(available: Pixels) -> Pixels {
+    (available - MIN_WORKSPACE).max(MIN_TABS)
+}
+
+fn vertical_tabs_width(requested: Pixels, viewport: Pixels, layout: Layout, open: bool) -> Pixels {
+    if open && layout == Layout::Vertical {
+        requested.clamp(MIN_TABS, max_tabs_width(viewport - MIN_SIDEBAR))
+    } else {
+        px(0.0)
+    }
+}
+
 struct Opsman {
     focus: FocusHandle,
     colors: Palette,
     status_bar: StatusBar,
+    requests: RequestTracker,
     runtime: Handle,
     branches: Vec<Branch>,
     messages: Vec<Text>,
-    selected: Option<Selection>,
+    tabs: Tabs,
     sidebar_width: Pixels,
+    tabs_width: Pixels,
     column_widths: HashMap<Column, Pixels>,
     grab_offset: Pixels,
 }
@@ -173,6 +203,7 @@ impl Opsman {
                             .map(|connection| Branch {
                                 connection,
                                 expanded: false,
+                                expanded_folders: HashSet::new(),
                                 status: Status::Disconnected,
                             })
                             .collect();
@@ -186,15 +217,18 @@ impl Opsman {
             });
         })
         .detach();
+        let requests = RequestTracker::default();
         Self {
             focus,
             colors,
-            status_bar: StatusBar::new(cx),
+            status_bar: StatusBar::new(requests.subscribe(), cx),
+            requests,
             runtime,
             branches: Vec::new(),
             messages: vec![i18n::LOADING],
-            selected: None,
+            tabs: Tabs::default(),
             sidebar_width: px(280.0),
+            tabs_width: px(216.0),
             column_widths: HashMap::new(),
             grab_offset: px(0.0),
         }
@@ -203,6 +237,9 @@ impl Opsman {
     fn change_setting(&mut self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
         let mut settings = *cx.global::<Settings>();
         setting.apply(&mut settings);
+        if matches!(setting, Setting::Tabs(_)) {
+            self.tabs.reveal_active();
+        }
         self.colors = apply_settings(settings, cx);
         cx.refresh_windows();
         if let Err(error) = setting.save() {
@@ -229,10 +266,12 @@ impl Opsman {
         }
         branch.status = Status::Connecting;
         let provider = branch.connection.provider.clone();
-        let name = branch.connection.name.clone();
+        let requests = self
+            .requests
+            .for_connection(provider.id(), &branch.connection.name);
         let request = self
             .runtime
-            .spawn(async move { provider.connect(&name).await });
+            .spawn(async move { provider.connect(requests).await });
         cx.spawn(async move |this, cx| {
             let result = request.await.unwrap_or(Err(i18n::CONNECT_FAILED));
             let _ = this.update(cx, |this, cx| {
@@ -246,44 +285,45 @@ impl Opsman {
         .detach();
     }
 
-    fn select(&mut self, index: usize, kind: ResourceKind, cx: &mut Context<Self>) {
-        let Status::Connected(session) = &self.branches[index].status else {
-            return;
-        };
-        let session = session.clone();
-        let request = self.runtime.spawn(async move { session.list(kind).await });
-        // Replacing the selection drops its GPUI task so late responses cannot overwrite it.
-        let task = cx.spawn(async move |this, cx| {
-            let table = request.await.unwrap_or(Err(i18n::LIST_FAILED));
-            let _ = this.update(cx, |this, cx| {
-                if let Some(selected) = &mut this.selected {
-                    if let Ok(table) = &table {
-                        selected.filters = filters::Filters::new(table, cx);
-                    }
-                    selected.table = Some(table);
-                    cx.notify();
-                }
-            });
-        });
-        self.selected = Some(Selection {
-            index,
-            kind,
-            table: None,
-            row: None,
-            filters: filters::Filters::default(),
-            _task: task,
-        });
-        cx.notify();
-    }
-
     fn resize(&mut self, target: Resize, width: Pixels, viewport: Pixels, cx: &mut Context<Self>) {
         match target {
-            Resize::Sidebar => self.sidebar_width = sidebar_width(width, viewport),
+            Resize::Sidebar { tabs } => {
+                self.sidebar_width = sidebar_width(width, viewport - tabs);
+            }
+            Resize::Tabs { sidebar } => {
+                // Keep the left edge fixed even when the window has squeezed the sidebar.
+                self.sidebar_width = sidebar;
+                self.tabs_width = width.clamp(MIN_TABS, max_tabs_width(viewport - sidebar));
+            }
             Resize::Column(column) => {
                 self.column_widths.insert(column, width);
             }
         }
         cx.notify();
+    }
+
+    fn splitter(&self, id: gpui::ElementId, layout: Layout) -> gpui::Stateful<gpui::Div> {
+        let handle = div()
+            .id(id)
+            .role(Role::Splitter)
+            .tab_index(0)
+            .absolute()
+            .hover(|style| style.bg(self.colors.accent.opacity(0.24)))
+            .focus_visible(|style| style.bg(self.colors.accent.opacity(0.50)));
+        match layout {
+            Layout::Vertical => handle
+                .aria_orientation(Orientation::Vertical)
+                .top_0()
+                .w(px(10.0))
+                .h_full()
+                .cursor_col_resize(),
+            Layout::Horizontal => handle
+                .aria_orientation(Orientation::Horizontal)
+                .left_0()
+                .h(px(10.0))
+                .w_full()
+                .cursor_row_resize(),
+        }
     }
 
     fn divider(
@@ -293,22 +333,12 @@ impl Opsman {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let id = match target {
-            Resize::Sidebar => gpui::ElementId::from("sidebar-divider"),
+            Resize::Sidebar { .. } => gpui::ElementId::from("sidebar-divider"),
+            Resize::Tabs { .. } => gpui::ElementId::from("tabs-divider"),
             Resize::Column(column) => ("column-divider", column.index).into(),
         };
-        div()
-            .id(id)
-            .role(Role::Splitter)
-            .aria_orientation(Orientation::Vertical)
+        self.splitter(id, Layout::Vertical)
             .aria_numeric_value(width.into())
-            .tab_index(0)
-            .absolute()
-            .top_0()
-            .w(px(10.0))
-            .h_full()
-            .cursor_col_resize()
-            .hover(|style| style.bg(self.colors.accent.opacity(0.24)))
-            .focus_visible(|style| style.bg(self.colors.accent.opacity(0.50)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -330,8 +360,16 @@ impl Opsman {
 impl Render for Opsman {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size().width;
-        let width = sidebar_width(self.sidebar_width, viewport);
-        let lang = cx.global::<Settings>().language;
+        let settings = *cx.global::<Settings>();
+        let lang = settings.language;
+        let tabs = vertical_tabs_width(
+            self.tabs_width,
+            viewport,
+            settings.tabs,
+            self.tabs.has_tabs(),
+        );
+        let available = viewport - tabs;
+        let width = sidebar_width(self.sidebar_width, available);
 
         div()
             .track_focus(&self.focus)
@@ -342,6 +380,9 @@ impl Render for Opsman {
                 }),
             )
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_active_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &LightTheme, window, cx| {
                 this.change_setting(Setting::Theme(Theme::Light), window, cx)
             }))
@@ -360,6 +401,12 @@ impl Render for Opsman {
             .on_action(cx.listener(|this, _: &HorizontalLayout, window, cx| {
                 this.change_setting(Setting::Layout(Layout::Horizontal), window, cx)
             }))
+            .on_action(cx.listener(|this, _: &VerticalTabs, window, cx| {
+                this.change_setting(Setting::Tabs(Layout::Vertical), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HorizontalTabs, window, cx| {
+                this.change_setting(Setting::Tabs(Layout::Horizontal), window, cx)
+            }))
             .on_action(move |_: &ShowHelp, window, cx| {
                 let _answer = window.prompt(
                     PromptLevel::Info,
@@ -371,7 +418,11 @@ impl Render for Opsman {
             })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    if this.selected.as_mut().is_some_and(|s| s.filters.dismiss()) {
+                    if this
+                        .tabs
+                        .active_mut()
+                        .is_some_and(|s| s.filters.dismiss() || s.log_picker.take().is_some())
+                    {
                         window.focus(&this.focus, cx);
                         cx.notify();
                     } else {
@@ -394,20 +445,42 @@ impl Render for Opsman {
             .text_sm()
             .text_color(self.colors.text)
             .child(
+                header(&self.colors)
+                    .id("toolbar")
+                    .role(Role::Toolbar)
+                    .aria_label(lang.get(i18n::TOOLBAR))
+                    .h(px(46.0))
+                    .bg(self.colors.panel)
+                    .child(env!("CARGO_PKG_VERSION")),
+            )
+            .child(
                 div()
                     .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(width, lang, cx))
-                    .child(self.workspace(lang, viewport - width, cx))
+                    .children(
+                        self.tab_strip(Layout::Vertical, lang, cx)
+                            .map(|strip| strip.w(tabs)),
+                    )
+                    .child(self.workspace(lang, available - width, cx))
                     .child(
-                        self.divider(Resize::Sidebar, width, cx)
+                        self.divider(Resize::Sidebar { tabs }, width, cx)
                             .aria_label(lang.get(i18n::PANEL_WIDTH))
                             .aria_min_numeric_value(MIN_SIDEBAR.into())
-                            .aria_max_numeric_value(max_sidebar_width(viewport).into())
+                            .aria_max_numeric_value(max_sidebar_width(available).into())
                             .left(width - px(5.0)),
-                    ),
+                    )
+                    .when(tabs > px(0.0), |panels| {
+                        panels.child(
+                            self.divider(Resize::Tabs { sidebar: width }, tabs, cx)
+                                .aria_label(lang.get(i18n::TABS_WIDTH))
+                                .aria_min_numeric_value(MIN_TABS.into())
+                                .aria_max_numeric_value(max_tabs_width(viewport - width).into())
+                                .left(width + tabs - px(5.0)),
+                        )
+                    }),
             )
             .child(self.status_bar.render(&self.colors, &self.branches, lang))
     }
@@ -420,7 +493,8 @@ pub fn run(runtime: Handle, discovery: JoinHandle<Registry>, settings: Settings)
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-w", CloseWindow, None),
+                KeyBinding::new("cmd-w", CloseTab, None),
+                KeyBinding::new("cmd-shift-w", CloseWindow, None),
             ]);
             let colors = apply_settings(settings, cx);
 
@@ -475,6 +549,24 @@ fn layout_menu_marks_only_the_selected_orientation() {
 }
 
 #[test]
+fn tabs_menu_marks_the_active_tab_orientation() {
+    for (tabs, checked) in [
+        (Layout::Vertical, [true, false]),
+        (Layout::Horizontal, [false, true]),
+    ] {
+        let menu = tabs_menu(tabs, Language::En);
+        assert_eq!(menu.name.as_ref(), "Tabs");
+        assert_eq!(
+            menu.items
+                .iter()
+                .map(MenuItem::is_checked)
+                .collect::<Vec<_>>(),
+            checked
+        );
+    }
+}
+
+#[test]
 fn language_menu_marks_only_the_selected_language() {
     for (lang, title, checked) in [
         (Language::Ru, "Язык", [true, false]),
@@ -497,4 +589,36 @@ fn sidebar_respects_both_panel_minimums_when_dragging_or_resizing() {
     assert_eq!(sidebar_width(px(-10.0), px(1040.0)), px(200.0));
     assert_eq!(sidebar_width(px(400.0), px(1040.0)), px(400.0));
     assert_eq!(sidebar_width(px(400.0), px(640.0)), px(280.0));
+}
+
+#[test]
+fn only_open_vertical_tabs_reserve_a_column_between_tree_and_content() {
+    assert_eq!(
+        vertical_tabs_width(px(216.), px(1040.), Layout::Horizontal, true),
+        px(0.)
+    );
+    assert_eq!(
+        vertical_tabs_width(px(216.), px(1040.), Layout::Vertical, false),
+        px(0.)
+    );
+    for (viewport, expected) in [(1040., 360.), (760., 360.), (640., 276.)] {
+        let tabs = vertical_tabs_width(px(216.), px(viewport), Layout::Vertical, true);
+        let available = px(viewport) - tabs;
+        let tree = sidebar_width(px(900.), available);
+        assert!(tabs > px(0.));
+        assert!(tree >= MIN_SIDEBAR);
+        assert_eq!(available - tree, px(expected));
+    }
+}
+
+#[test]
+fn vertical_tabs_respect_user_width_and_leave_space_for_content() {
+    let width = |requested, viewport| {
+        vertical_tabs_width(px(requested), px(viewport), Layout::Vertical, true)
+    };
+    assert_eq!(width(100., 1040.), MIN_TABS);
+    assert_eq!(width(320., 1040.), px(320.));
+    assert_eq!(width(320., 800.), px(240.));
+    assert_eq!(width(320., 640.), MIN_TABS);
+    assert_eq!(max_tabs_width(px(1040.) - px(280.)), px(400.));
 }

@@ -1,12 +1,13 @@
 [package]
 name = "opsman"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 license-file = "LICENSE"
 
 [dependencies]
 async-trait = "0.1"
+futures-util = { version = "0.3", features = ["io"] }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
@@ -16,7 +17,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2.2"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

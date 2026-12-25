@@ -1,19 +1,37 @@
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::{Namespace, Node};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::{Api, ResourceExt, api::ListParams};
 
-use super::{Cluster, api_error};
-use crate::core::{Cell, FilterKind, ResourceKind, ResourceRow, ResourceTable, Result, Session};
+use super::{Cluster, api_error, workloads};
+use crate::core::ListOptions;
+use crate::core::{
+    Cell, FilterKind, ResourceFolder, ResourceKind, ResourceRow, ResourceTable, Result, Session,
+};
 use crate::i18n;
 
 const NODES: ResourceKind = ResourceKind {
     id: "nodes",
     label: i18n::NODES,
+    namespaced: false,
 };
 const NAMESPACES: ResourceKind = ResourceKind {
     id: "namespaces",
     label: i18n::NAMESPACES,
+    namespaced: false,
 };
+
+pub(super) fn value(s: String) -> Cell {
+    Cell::Value(if s.is_empty() { "—".to_owned() } else { s })
+}
+
+pub(super) fn timestamp(time: Option<Time>) -> Cell {
+    time.map(|time| Cell::DateTime {
+        text: time.0.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+        utc: jiff::tz::Offset::UTC.to_datetime(time.0).date(),
+    })
+    .unwrap_or_else(|| Cell::Value("—".to_owned()))
+}
 
 fn node_row(node: Node) -> ResourceRow {
     let name = node.name_any();
@@ -39,25 +57,19 @@ fn node_row(node: Node) -> ResourceRow {
         Some("False") => i18n::NOT_READY,
         _ => i18n::UNKNOWN,
     };
-    let created = node
-        .metadata
-        .creation_timestamp
-        .map(|time| Cell::DateTime {
-            text: time.0.strftime("%Y-%m-%d %H:%M:%S").to_string(),
-            utc: jiff::tz::Offset::UTC.to_datetime(time.0).date(),
-        })
-        .unwrap_or_else(|| Cell::Value("—".to_owned()));
+    let created = timestamp(node.metadata.creation_timestamp);
     let info = status.node_info.unwrap_or_default();
     let spec = node.spec.unwrap_or_default();
     let capacity = status.capacity.unwrap_or_default();
     let quantity = |key: &str| capacity.get(key).map(|q| q.0.clone()).unwrap_or_default();
-    let value = |s: String| Cell::Value(if s.is_empty() { "—".to_owned() } else { s });
     let scheduling = if spec.unschedulable == Some(true) {
-        i18n::CORDONED
+        i18n::YES
     } else {
-        i18n::NOT_CORDONED
+        i18n::NO
     };
     ResourceRow {
+        actions: Vec::new(),
+        state: None,
         cells: vec![
             Cell::Value(name),
             Cell::Value(ip.to_owned()),
@@ -85,17 +97,39 @@ impl Session for Cluster {
         &[NODES, NAMESPACES]
     }
 
-    async fn list(&self, kind: ResourceKind) -> Result<ResourceTable> {
+    fn folders(&self) -> &'static [ResourceFolder] {
+        &[workloads::WORKLOADS]
+    }
+
+    async fn namespaces(&self) -> Result<Vec<String>> {
+        let api = Api::<Namespace>::all(self.client.clone());
+        let mut names = self
+            .requests
+            .track("LIST namespaces", api.list_metadata(&ListParams::default()))
+            .await
+            .map_err(api_error)?
+            .items
+            .into_iter()
+            .filter_map(|ns| ns.metadata.name)
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable> {
         let params = ListParams::default();
         match kind {
             NODES => {
-                let mut nodes = Api::<Node>::all(self.0.clone())
-                    .list(&params)
+                let api = Api::<Node>::all(self.client.clone());
+                let mut nodes = self
+                    .requests
+                    .track("LIST nodes", api.list(&params))
                     .await
                     .map_err(api_error)?
                     .items;
                 nodes.sort_unstable_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
                 Ok(ResourceTable {
+                    has_more: false,
                     columns: &[
                         (i18n::NAME, FilterKind::Regex),
                         (i18n::IP, FilterKind::Ip),
@@ -105,28 +139,28 @@ impl Session for Cluster {
                         ),
                         (i18n::CREATED, FilterKind::DateRange),
                     ],
-                    rows: nodes.into_iter().map(node_row).collect(),
-                })
-            }
-            NAMESPACES => {
-                let mut namespaces = Api::<Namespace>::all(self.0.clone())
-                    .list_metadata(&params)
-                    .await
-                    .map_err(api_error)?
-                    .items;
-                namespaces.sort_unstable_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-                Ok(ResourceTable {
-                    columns: &[(i18n::NAME, FilterKind::None)],
-                    rows: namespaces
+                    rows: nodes
                         .into_iter()
-                        .map(|ns| ResourceRow {
-                            cells: vec![Cell::Value(ns.name_any())],
-                            details: Vec::new(),
-                        })
+                        .map(|node| super::yaml::row(self, node, false, node_row))
                         .collect(),
                 })
             }
-            _ => Err(i18n::UNKNOWN_KIND),
+            NAMESPACES => Ok(ResourceTable {
+                has_more: false,
+                columns: &[(i18n::NAME, FilterKind::None)],
+                rows: self
+                    .namespaces()
+                    .await?
+                    .into_iter()
+                    .map(|ns| ResourceRow {
+                        actions: Vec::new(),
+                        cells: vec![Cell::Value(ns)],
+                        details: Vec::new(),
+                        state: None,
+                    })
+                    .collect(),
+            }),
+            _ => workloads::list(self, kind, options).await,
         }
     }
 }

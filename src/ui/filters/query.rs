@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(super) enum Query {
+pub(in crate::ui) enum Query {
     #[default]
     Any,
     Name(Regex),
@@ -29,6 +29,14 @@ impl Query {
                 Self::network(text.trim()).unwrap_or(Self::Invalid(i18n::INVALID_IP))
             }
             _ => Self::Any,
+        }
+    }
+
+    pub fn matches_text(&self, text: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Name(re) => re.is_match(text),
+            _ => false,
         }
     }
 
