@@ -1,10 +1,11 @@
 mod calendar;
 mod input;
+mod namespaces;
 mod query;
 
 use gpui::{
-    Context, Div, Entity, Pixels, Role, Stateful, Toggled, anchored, deferred, div, point,
-    prelude::*, px,
+    AnimationExt, Context, Div, Entity, Pixels, Role, SpringAnimation, SpringConfig, Stateful,
+    Toggled, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::{Opsman, Palette};
@@ -13,8 +14,8 @@ use crate::{
     i18n::{self, Language, Text},
 };
 use calendar::Calendar;
-use input::{Changed, Input};
-use query::Query;
+pub(super) use input::{Changed, Input};
+pub(super) use query::Query;
 
 #[derive(Default)]
 struct Field {
@@ -27,6 +28,7 @@ pub(super) struct Filters {
     fields: Vec<Field>,
     open: Option<usize>,
     calendar: Calendar,
+    picker: Option<namespaces::Picker>,
 }
 
 impl Filters {
@@ -67,7 +69,7 @@ impl Filters {
     }
 
     pub fn dismiss(&mut self) -> bool {
-        self.open.take().is_some()
+        self.picker.take().is_some() || self.open.take().is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -91,7 +93,20 @@ impl Filters {
     }
 }
 
-fn button(
+fn filter_popup(id: &'static str, colors: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .rounded_md()
+        .shadow_lg()
+        .bg(colors.background)
+        .text_color(colors.text)
+        .border_1()
+        .border_color(colors.border)
+        .p_2()
+}
+
+pub(super) fn button(
     id: impl Into<gpui::ElementId>,
     colors: &Palette,
     label: impl Into<gpui::SharedString>,
@@ -110,9 +125,59 @@ fn button(
         .focus_visible(|style| style.bg(colors.selection).text_color(colors.selected_text))
 }
 
+pub(super) fn checkbox(
+    id: impl Into<gpui::ElementId>,
+    colors: &Palette,
+    label: impl Into<gpui::SharedString>,
+    checked: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    let (off, on) = (colors.switch_off, colors.switch_on);
+    let slide = SpringAnimation::new(SpringConfig::new(900., 60., 1.)).to(checked);
+    let track = div()
+        .relative()
+        .flex_none()
+        .w(px(42.))
+        .h(px(24.))
+        .rounded_full()
+        .with_spring("switch", slide, move |track, phase| {
+            track.bg(phase.interpolate_clamped(off, on)).child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(phase.interpolate_clamped(px(2.), px(20.)))
+                    .size(px(20.))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .shadow_sm(),
+            )
+        });
+    button(id, colors, label.clone())
+        .role(Role::Switch)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .justify_start()
+        .text_color(colors.text)
+        .max_w_full()
+        .gap_2()
+        .min_h(px(36.))
+        .px_2()
+        .child(track)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_ellipsis_middle()
+                .child(label),
+        )
+}
+
 impl Opsman {
     fn update_filters(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Filters)) {
-        let Some(selected) = &mut self.selected else {
+        let Some(selected) = self.tabs.active_mut() else {
             return;
         };
         let Some(Ok(table)) = &selected.table else {
@@ -123,7 +188,7 @@ impl Opsman {
             && selected.filters.error().is_none()
             && !selected.filters.matches(row)
         {
-            selected.row = None;
+            selected.select_row(None);
         }
         cx.notify();
     }
@@ -138,12 +203,17 @@ impl Opsman {
             .text_color(self.colors.accent)
             .child(title)
             .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(selected) = &mut this.selected
+                if let Some(selected) = this.tabs.active_mut()
                     && let Some(Ok(table)) = &selected.table
                 {
                     selected.filters = Filters::new(table, cx);
                     window.focus(&this.focus, cx);
-                    cx.notify();
+                    if selected.options.namespaces.is_empty() {
+                        cx.notify();
+                    } else {
+                        selected.options = Default::default();
+                        this.refresh_tab(cx);
+                    }
                 }
             }))
     }
@@ -155,7 +225,7 @@ impl Opsman {
         lang: Language,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let filters = &self.selected.as_ref()?.filters;
+        let filters = &self.tabs.active()?.filters;
         if filters.fields.is_empty() {
             return None;
         }
@@ -226,15 +296,7 @@ impl Opsman {
                         }
                         _ => self.calendar(index, filters, lang, cx),
                     };
-                    let popup = div()
-                        .id("filter-popup")
-                        .occlude()
-                        .rounded_md()
-                        .shadow_lg()
-                        .bg(colors.background)
-                        .border_1()
-                        .border_color(colors.border)
-                        .p_2()
+                    let popup = filter_popup("filter-popup", colors)
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.update_filters(cx, |f| f.open = None);
                         }))
@@ -281,26 +343,15 @@ impl Opsman {
         cx: &mut Context<Self>,
     ) -> Div {
         div()
-            .w(px(168.))
+            .w(px(196.))
             .children(choices.iter().enumerate().map(|(i, &choice)| {
                 let selected = matches!(query, Query::Choices(items) if items.contains(&choice));
                 let title = lang.get(choice);
-                button(("choice", i), &self.colors, title)
-                    .role(Role::CheckBox)
-                    .aria_toggled(if selected {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .justify_start()
-                    .gap_2()
-                    .h(px(30.))
-                    .px_2()
-                    .child(if selected { "☑" } else { "☐" })
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                checkbox(("choice", i), &self.colors, title, selected).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.update_filters(cx, |f| f.fields[index].query.toggle(choice));
-                    }))
+                    },
+                ))
             }))
     }
 }
@@ -313,6 +364,8 @@ mod tests {
     #[test]
     fn filters_intersect_columns_but_accept_any_selected_label() {
         let row = |name: &str, status| ResourceRow {
+            actions: Vec::new(),
+            state: None,
             cells: vec![Cell::Value(name.into()), Cell::Label(status)],
             details: vec![],
         };

@@ -1,7 +1,13 @@
-use gpui::{Context, Div, Pixels, Role, Stateful, div, prelude::*, px, svg};
+use gpui::{
+    Bounds, Context, Div, Pixels, Point, Role, Size, Stateful, canvas, div, fill, point,
+    prelude::*, px, size, svg,
+};
 
 use super::{Opsman, Palette, Status, header};
+use crate::core::ResourceKind;
 use crate::i18n::{self, Language};
+
+const FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/folder.svg");
 
 fn row(colors: &Palette, id: (&'static str, usize), label: String) -> Stateful<Div> {
     div()
@@ -13,15 +19,95 @@ fn row(colors: &Palette, id: (&'static str, usize), label: String) -> Stateful<D
         .flex()
         .flex_none()
         .items_center()
-        .gap_2()
+        .gap(px(6.))
         .rounded_md()
-        .p_2()
+        .p(px(6.))
         .border_1()
         .border_color(gpui::transparent_black())
         .focus_visible(|style| style.border_color(colors.accent))
 }
 
+fn guide_dots(area: Size<Pixels>, last: bool) -> impl Iterator<Item = Point<Pixels>> {
+    let pitch = px(4.);
+    let mid = area.height / 2.;
+    let rows = (mid / pitch).round().max(1.) as usize;
+    let columns = (area.width / pitch) as usize;
+    let step = mid / rows as f32;
+    let vertical = if last { rows } else { rows * 2 };
+    (0..vertical)
+        .map(move |i| point(pitch / 2., step * (i as f32 + 0.5)))
+        .chain((1..columns).map(move |i| point(pitch * (i as f32 + 0.5), mid)))
+}
+
+fn tree_guide(colors: &Palette, last: bool) -> impl IntoElement {
+    let color = colors.separator;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for center in guide_dots(bounds.size, last) {
+                let dot = Bounds::centered_at(bounds.origin + center, size(px(2.), px(2.)));
+                window.paint_quad(fill(dot, color).corner_radii(px(1.)));
+            }
+        },
+    )
+    .ml_8()
+    .w_4()
+    .flex_none()
+}
+
+#[test]
+fn last_branch_stops_at_the_row_midpoint() {
+    let area = size(px(16.), px(32.));
+    let middle = point(px(14.), px(16.));
+    assert!(guide_dots(area, true).any(|p| p == middle));
+    assert!(guide_dots(area, true).all(|p| p.y <= middle.y));
+    assert!(guide_dots(area, false).any(|p| p.y > middle.y));
+}
+
+fn folder_icon(colors: &Palette) -> impl IntoElement {
+    svg()
+        .data(FOLDER_ICON)
+        .size(px(16.0))
+        .text_color(colors.muted)
+        .flex_none()
+}
+
+fn disclosure(colors: &Palette, expanded: bool) -> Div {
+    div()
+        .w(px(10.0))
+        .flex_none()
+        .text_color(colors.muted)
+        .child(if expanded { "▾" } else { "▸" })
+}
+
 impl Opsman {
+    fn resource_row(
+        &self,
+        index: usize,
+        kind: ResourceKind,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let colors = &self.colors;
+        let selected = self
+            .tabs
+            .active()
+            .is_some_and(|s| s.index == index && s.kind == kind);
+        row(colors, (kind.id, index), lang.get(kind.label).to_owned())
+            .aria_selected(selected)
+            .flex_1()
+            .min_w_0()
+            .when(selected, |row| {
+                row.bg(colors.selection).text_color(colors.selected_text)
+            })
+            .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
+            .child(folder_icon(colors))
+            .child(div().min_w_0().truncate().child(lang.get(kind.label)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_tab(index, kind, window, cx)),
+            )
+    }
+
     pub(super) fn sidebar(
         &self,
         width: Pixels,
@@ -54,12 +140,7 @@ impl Opsman {
                 .aria_level(1)
                 .aria_expanded(branch.expanded)
                 .hover(|style| style.bg(colors.hover))
-                .child(
-                    div()
-                        .w(px(10.0))
-                        .text_color(colors.muted)
-                        .child(if branch.expanded { "▾" } else { "▸" }),
-                )
+                .child(disclosure(colors, branch.expanded))
                 .child(
                     svg()
                         .data(connection.provider.icon())
@@ -96,26 +177,55 @@ impl Opsman {
                         .child(hint().child(lang.get(i18n::RETRY)));
                 }
                 Status::Connected(session) => {
-                    for &kind in session.resources() {
-                        let selected = self
-                            .selected
-                            .as_ref()
-                            .is_some_and(|s| s.index == index && s.kind == kind);
+                    let resources = session.resources();
+                    let folders = session.folders();
+                    for (position, &kind) in resources.iter().enumerate() {
+                        let last = folders.is_empty() && position + 1 == resources.len();
                         tree = tree.child(
-                            row(colors, (kind.id, index), lang.get(kind.label).to_owned())
-                                .aria_level(2)
-                                .aria_selected(selected)
-                                .ml_6()
-                                .pl_5()
-                                .when(selected, |row| {
-                                    row.bg(colors.selection).text_color(colors.selected_text)
-                                })
-                                .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
-                                .child(lang.get(kind.label))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.select(index, kind, cx)),
-                                ),
+                            div()
+                                .flex()
+                                .child(tree_guide(colors, last))
+                                .child(self.resource_row(index, kind, lang, cx).aria_level(2)),
                         );
+                    }
+                    for (position, folder) in folders.iter().enumerate() {
+                        let expanded = branch.expanded_folders.contains(folder.id);
+                        let title = lang.get(folder.label);
+                        let toggle = row(colors, (folder.id, index), title.to_owned())
+                            .aria_level(2)
+                            .aria_expanded(expanded)
+                            .flex_1()
+                            .min_w_0()
+                            .hover(|style| style.bg(colors.hover))
+                            .child(disclosure(colors, expanded))
+                            .child(folder_icon(colors))
+                            .child(div().min_w_0().truncate().child(title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let open = &mut this.branches[index].expanded_folders;
+                                if !open.remove(folder.id) {
+                                    open.insert(folder.id);
+                                }
+                                cx.notify();
+                            }));
+                        tree = tree.child(
+                            div()
+                                .flex()
+                                .child(tree_guide(colors, position + 1 == folders.len()))
+                                .child(toggle),
+                        );
+                        if expanded {
+                            for (i, &kind) in folder.kinds.iter().enumerate() {
+                                tree = tree.child(
+                                    div()
+                                        .flex()
+                                        .pl(px(26.))
+                                        .child(tree_guide(colors, i + 1 == folder.kinds.len()))
+                                        .child(
+                                            self.resource_row(index, kind, lang, cx).aria_level(3),
+                                        ),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -129,7 +239,11 @@ impl Opsman {
             .bg(colors.panel)
             .border_r_1()
             .border_color(colors.border)
-            .child(header(colors).child(lang.get(i18n::CONNECTIONS)))
+            .child(
+                header(colors)
+                    .h(px(48.0))
+                    .child(lang.get(i18n::CONNECTIONS)),
+            )
             .child(tree)
     }
 }

@@ -1,14 +1,127 @@
 use gpui::{Context, Div, Role, Window, div, prelude::*, px};
 
-use super::{Opsman, Settings, header};
-use crate::{core::ResourceTable, i18n};
+use super::{
+    Opsman, Settings,
+    filters::{button, checkbox},
+    header,
+};
+use crate::{
+    core::{LogChoice, ResourceAction, ResourceTable, combine_logs},
+    i18n,
+};
+
+pub(super) struct LogPicker {
+    action: usize,
+    checked: Vec<bool>,
+}
 
 impl Opsman {
     pub(super) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.as_mut().and_then(|s| s.row.take()).is_some() {
+        if let Some(tab) = self.tabs.active_mut()
+            && tab.row.is_some()
+        {
+            tab.select_row(None);
             window.focus(&self.focus, cx);
             cx.notify();
         }
+    }
+
+    fn log_action(
+        &self,
+        position: usize,
+        title: &str,
+        all_label: i18n::Text,
+        choices: &[LogChoice],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = &self.colors;
+        let lang = cx.global::<Settings>().language;
+        let logs = lang.get(i18n::LOGS);
+        let open = |id: &'static str, label: String, selected: Vec<LogChoice>| {
+            let title = title.to_owned();
+            button((id, position), colors, label.clone())
+                .min_w_0()
+                .border_1()
+                .border_color(colors.border)
+                .px_2()
+                .py_1()
+                .text_color(colors.accent)
+                .child(div().truncate().text_ellipsis_middle().child(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(tab) = this.tabs.active()
+                        && let Some((title, source)) = combine_logs(&title, selected.clone(), lang)
+                    {
+                        this.open_logs(tab.index, title, source, window, cx);
+                    }
+                }))
+        };
+        let group = div().min_w_0().flex().flex_col().items_start().gap_1();
+        if let [only] = choices {
+            return group.child(open(
+                "logs",
+                format!("{logs} · {}", only.name),
+                choices.to_vec(),
+            ));
+        }
+        let picker = self
+            .tabs
+            .active()
+            .and_then(|tab| tab.log_picker.as_ref())
+            .filter(|picker| picker.action == position);
+        let expanded = picker.is_some();
+        let count = choices.len();
+        let group = group.child(
+            button(("logs", position), colors, logs)
+                .aria_expanded(expanded)
+                .border_1()
+                .border_color(colors.border)
+                .px_2()
+                .py_1()
+                .gap_1()
+                .text_color(colors.accent)
+                .child(logs)
+                .child(if expanded { "▴" } else { "▾" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(tab) = this.tabs.active_mut() {
+                        tab.log_picker = (!expanded).then(|| LogPicker {
+                            action: position,
+                            checked: vec![false; count],
+                        });
+                        cx.notify();
+                    }
+                })),
+        );
+        let Some(picker) = picker else { return group };
+        let mut group = group.child(open(
+            "logs-all",
+            lang.get(all_label).to_owned(),
+            choices.to_vec(),
+        ));
+        let mut selected = Vec::new();
+        for (i, (choice, &checked)) in choices.iter().zip(&picker.checked).enumerate() {
+            if checked {
+                selected.push(choice.clone());
+            }
+            group = group.child(
+                checkbox(("log-choice", i), colors, choice.name.clone(), checked).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(value) = this
+                            .tabs
+                            .active_mut()
+                            .and_then(|tab| tab.log_picker.as_mut())
+                            .and_then(|picker| picker.checked.get_mut(i))
+                        {
+                            *value = !*value;
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        }
+        group.when(!selected.is_empty(), |group| {
+            let label = format!("{} ({})", lang.get(i18n::OPEN_SELECTED), selected.len());
+            group.child(open("logs-selected", label, selected))
+        })
     }
 
     pub(super) fn details(
@@ -46,6 +159,41 @@ impl Opsman {
             .map(|&(label, _)| label)
             .zip(&row.cells)
             .chain(row.details.iter().map(|(key, value)| (*key, value)));
+        let actions = row
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(position, action)| match action {
+                ResourceAction::Yaml { title, source } => {
+                    let title = title.clone();
+                    let source = source.clone();
+                    div().child(
+                        button(("yaml", position), colors, lang.get(i18n::OPEN_YAML))
+                            .border_1()
+                            .border_color(colors.border)
+                            .px_2()
+                            .py_1()
+                            .text_color(colors.accent)
+                            .child("YAML ↗")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(tab) = this.tabs.active() {
+                                    this.open_yaml(
+                                        tab.index,
+                                        title.clone(),
+                                        source.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                }
+                ResourceAction::Logs {
+                    title,
+                    all_label,
+                    choices,
+                } => self.log_action(position, title, *all_label, choices, cx),
+            });
         Some(
             div()
                 .flex()
@@ -77,6 +225,27 @@ impl Opsman {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .when(!row.actions.is_empty(), |panel| {
+                            panel.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(colors.row_border)
+                                    .child(
+                                        div()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .child(lang.get(i18n::ACTIONS)),
+                                    )
+                                    .children(actions),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()

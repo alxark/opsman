@@ -8,12 +8,12 @@ use gpui::{
 
 use crate::{config::Settings, i18n::Text, ui::Palette};
 
-pub(super) struct Changed;
+pub(in crate::ui) struct Changed;
 
-pub(super) struct Input {
+pub(in crate::ui) struct Input {
     label: Text,
     hint: Text,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     pub text: String,
     anchor: usize,
     caret: usize,
@@ -46,6 +46,11 @@ impl Input {
             marked: None,
             layout: None,
         }
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(Some(0..self.text.encode_utf16().count()), "", window, cx);
+        window.focus(&self.focus, cx);
     }
 
     fn selection(&self) -> Range<usize> {
@@ -265,6 +270,7 @@ impl Render for Input {
             .aria_placeholder(hint)
             .size_full()
             .rounded_md()
+            .bg(colors.background)
             .border_1()
             .border_color(gpui::transparent_black())
             .focus(|s| s.border_color(colors.accent))
@@ -303,11 +309,7 @@ impl Render for Input {
                         let run = TextRun {
                             len: text.len(),
                             font: style.font(),
-                            color: if empty {
-                                colors.muted.into()
-                            } else {
-                                style.color
-                            },
+                            color: if empty { colors.muted } else { colors.text }.into(),
                             background_color: None,
                             underline: None,
                             strikethrough: None,

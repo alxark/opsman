@@ -10,5 +10,6 @@ pub(super) fn render(branches: &[Branch], lang: Language) -> impl IntoElement {
         .count();
     div()
         .id("active-connections")
-        .child(format!("{}: {active}", lang.get(i18n::ACTIVE)))
+        .aria_label(format!("{}: {active}", lang.get(i18n::ACTIVE)))
+        .child(active.to_string())
 }

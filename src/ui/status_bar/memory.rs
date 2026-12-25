@@ -42,7 +42,8 @@ impl Render for Memory {
         };
         div()
             .id("process-memory")
-            .child(format!("{}: {value}", lang.get(i18n::MEMORY)))
+            .aria_label(format!("{}: {value}", lang.get(i18n::MEMORY)))
+            .child(value)
     }
 }
 

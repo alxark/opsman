@@ -5,8 +5,231 @@ use std::{
 };
 
 use super::*;
-use crate::core::{Cell, FilterKind, Registry};
+use crate::core::{
+    Cell, FilterKind, ListOptions, LogEvent, Registry, RequestTracker, ResourceAction,
+};
 use crate::i18n::Language::{En, Ru};
+
+#[test]
+fn yaml_loads_the_selected_object_on_demand_and_preserves_unknown_fields() {
+    use k8s_openapi::serde_json::{Value, json};
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(
+        format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let tracker = RequestTracker::default();
+    let active = tracker.subscribe();
+    let mock = thread::spawn(move || {
+        let list = r#"{"items":[{"metadata":{"name":"api","namespace":"test"}}]}"#;
+        let object = json!({
+            "apiVersion":"v1", "kind":"Pod",
+            "metadata":{"namespace":"test","name":"api","resourceVersion":"123","newField":true},
+            "spec":{"futureSetting":"true","containers":[{"name":"web","image":"web:2"}]},
+            "status":{"phase":"Running","message":"первая\nвторая"}
+        });
+        for (operation, expected, status, body) in [
+            ("LIST pods", "/api/v1/pods", "200 OK", list.to_owned()),
+            ("GET pods", "/api/v1/namespaces/test/pods/api", "200 OK", object.to_string()),
+            ("GET pods", "/api/v1/namespaces/test/pods/api", "403 Forbidden", r#"{"status":"Failure","code":403,"message":"private response","reason":"Forbidden"}"#.into()),
+            ("LIST nodes", "/api/v1/nodes", "200 OK", r#"{"items":[{"metadata":{"name":"node.example"}}]}"#.into()),
+            ("GET nodes", "/api/v1/nodes/node.example", "404 Not Found", r#"{"status":"Failure","code":404,"message":"gone","reason":"NotFound"}"#.into()),
+        ] {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut headers = BufReader::new(&socket).lines().map(|line| line.unwrap());
+            let line = headers.next().unwrap();
+            let mut parts = line.split_whitespace();
+            assert_eq!(parts.next(), Some("GET"));
+            assert_eq!(parts.next().unwrap().split('?').next(), Some(expected));
+            assert!(headers.any(|line| line.is_empty()));
+            assert_eq!(active.borrow()[0].operation, operation);
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        object
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+        let pods = cluster.folders()[0].kinds[0];
+        let table = cluster.list(pods, &ListOptions::default()).await.unwrap();
+        let [ResourceAction::Yaml { title, source }] = &table.rows[0].actions[..] else {
+            panic!("missing YAML")
+        };
+        assert_eq!(title, "Pod/test/api");
+        let text = source.load().await.unwrap();
+        assert!(text.contains("apiVersion: v1"));
+        let document: Value = serde_saphyr::from_str(&text).unwrap();
+        assert_eq!(source.load().await, Err(i18n::FORBIDDEN));
+        let nodes = cluster
+            .list(cluster.resources()[0], &ListOptions::default())
+            .await
+            .unwrap();
+        let [ResourceAction::Yaml { source, .. }] = &nodes.rows[0].actions[..] else {
+            panic!("missing node YAML")
+        };
+        assert_eq!(source.load().await, Err(i18n::RESOURCE_GONE));
+        assert!(tracker.subscribe().borrow().is_empty());
+        assert_eq!(document, mock.join().unwrap());
+    });
+}
+
+#[test]
+fn pod_actions_follow_the_selected_container_before_eof() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let tracker = RequestTracker::default();
+    let events = tracker.subscribe();
+    let (resume, next) = std::sync::mpsc::channel();
+    let mock = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+        assert!(lines.next().unwrap().starts_with("GET /api/v1/pods?"));
+        assert!(lines.any(|line| line.is_empty()));
+        let body = r#"{"items":[{"metadata":{"namespace":"dev","name":"app-1"},"spec":{
+            "containers":[{"name":"web"},{"name":"proxy"}],
+            "initContainers":[{"name":"setup"}],"ephemeralContainers":[{"name":"debug"}]
+        }}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        drop(stream);
+
+        let (mut stream, _) = server.accept().unwrap();
+        let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+        let path = lines.next().unwrap();
+        assert!(path.starts_with("GET /api/v1/namespaces/dev/pods/app-1/log?"));
+        assert!(
+            path.contains("follow=true")
+                && path.contains("timestamps=true")
+                && path.contains("container=proxy")
+                && path.contains("tailLines=100")
+        );
+        assert!(lines.any(|line| line.is_empty()));
+        assert_eq!(events.borrow()[0].operation, "GET pods/log");
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nfirst\r\ns\r\n").unwrap();
+        next.recv_timeout(Duration::from_secs(3)).unwrap();
+        write!(stream, "5\r\necond\r\n0\r\n\r\n").unwrap();
+        drop(stream);
+
+        let (mut stream, _) = server.accept().unwrap();
+        assert!(
+            BufReader::new(&stream)
+                .lines()
+                .any(|line| line.unwrap().is_empty())
+        );
+        let denied = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"private details"}"#;
+        write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{denied}", denied.len()).unwrap();
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(
+            Config::new(uri),
+            tracker.for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        let pods = cluster.folders()[0].kinds[0];
+        let table = cluster.list(pods, &ListOptions::default()).await.unwrap();
+        let actions = &table.rows[0].actions;
+        assert_eq!(actions.len(), 2);
+        let crate::core::ResourceAction::Logs { title, choices, .. } = &actions[0] else { panic!("missing logs") };
+        assert_eq!(
+            choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["web", "proxy", "setup", "debug"]
+        );
+        let (title, source) =
+            crate::core::combine_logs(title, vec![choices[1].clone()], En).unwrap();
+        assert_eq!(title, "dev/app-1/proxy");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let first = source.clone();
+        let reader = tokio::spawn(async move { first.stream(tx).await });
+        assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Following)));
+        assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Line { text, bytes: 7, .. }) if text == "first"));
+        assert!(tracker.subscribe().borrow().is_empty());
+        resume.send(()).unwrap();
+        assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Line { text, bytes: 6, .. }) if text == "second"));
+        reader.await.unwrap().unwrap();
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        assert_eq!(source.stream(tx).await, Err(i18n::POD_LOG_FORBIDDEN));
+        assert!(tracker.subscribe().borrow().is_empty());
+    });
+    mock.join().unwrap();
+}
+
+#[test]
+fn log_reconnect_resumes_without_replaying_the_boundary_or_partial_line() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(
+        format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let mock = thread::spawn(move || {
+        let earlier = "2026-12-24T20:09:39.1Z earlier\n";
+        let same = "2026-12-24T20:09:39.987654321Z same\n";
+        let next = "2026-12-24T20:09:40Z complete\n";
+        for resumed in [false, true] {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut headers = BufReader::new(&socket).lines().map(|line| line.unwrap());
+            let path = headers.next().unwrap();
+            assert!(headers.any(|line| line.is_empty()));
+            assert!(path.contains("timestamps=true") && path.contains("follow=true"));
+            let body = if resumed {
+                assert!(
+                    path.contains("sinceTime=2026-12-24T20%3A09%3A39Z"),
+                    "{path}"
+                );
+                assert!(!path.contains("tailLines"));
+                format!("{earlier}{same}{same}{same}{next}")
+            } else {
+                assert!(path.contains("tailLines=100") && !path.contains("sinceTime"));
+                format!("{earlier}{same}{same}2026-12-24T20:09:40Z comp")
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n", body.len()).unwrap();
+            if resumed {
+                write!(socket, "0\r\n\r\n").unwrap();
+            }
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let tracker = RequestTracker::default();
+        let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+        let pod: k8s_openapi::api::core::v1::Pod = serde_saphyr::from_str(
+            "metadata: {namespace: dev, name: app}\nspec: {containers: [{name: web}]}",
+        )
+        .unwrap();
+        let actions = logs::actions(&cluster, &pod.metadata, pod.spec.as_ref().unwrap());
+        let crate::core::ResourceAction::Logs { choices, .. } = &actions[0] else {
+            panic!("missing logs")
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            choices[0].source.stream(tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut output = Vec::new();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                LogEvent::Line { text, bytes, .. } => {
+                    assert_eq!(bytes, text.len() + 1);
+                    output.push(text);
+                }
+                LogEvent::Following => events.push("live"),
+                LogEvent::ReconnectAt { .. } => events.push("wait"),
+                LogEvent::ReconnectAttempt => events.push("retry"),
+                LogEvent::ReconnectDone(_) => events.push("done"),
+                LogEvent::Notice(_) => panic!("unexpected notice"),
+            }
+        }
+        assert_eq!(events, ["live", "wait", "retry", "done", "live"]);
+        assert_eq!(output, ["earlier", "same", "same", "same", "complete"]);
+        assert!(tracker.subscribe().borrow().is_empty());
+    });
+    mock.join().unwrap();
+}
 
 #[test]
 fn selected_context_is_used_and_forbidden_nodes_do_not_block_namespaces() {
@@ -45,6 +268,8 @@ users:
         ["admin", "reader"]
     );
 
+    let tracker = RequestTracker::default();
+    let events = tracker.subscribe();
     let mock = thread::spawn(move || {
         let denied = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"private details"}"#;
         let items = r#"{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","items":[{"metadata":{"name":"z"}},{"metadata":{"name":"a"}}]}"#;
@@ -68,6 +293,20 @@ users:
             ("/api/v1/nodes", "200 OK", nodes),
         ] {
             let (mut stream, _) = server.accept().unwrap();
+            {
+                let active = events.borrow();
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].provider, "kubernetes");
+                assert_eq!(&*active[0].connection, "reader");
+                assert_eq!(
+                    active[0].operation,
+                    match path {
+                        "/version" => "GET version",
+                        "/api/v1/nodes" => "LIST nodes",
+                        _ => "LIST namespaces",
+                    }
+                );
+            }
             let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
             assert!(lines.next().unwrap().starts_with(&format!("GET {path}")));
             let headers = lines
@@ -90,15 +329,18 @@ users:
     });
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let session = provider.connect("reader").await.unwrap();
+        let session = provider.connect(tracker.for_connection(provider.id(), "reader")).await.unwrap();
+        assert!(tracker.subscribe().borrow().is_empty());
         assert_eq!(provider.0.current_context.as_deref(), Some("admin"));
         let kinds = session.resources();
         assert_eq!(kinds[0].id, "nodes");
         assert_eq!(kinds[1].id, "namespaces");
-        assert_eq!(session.list(kinds[0]).await.err(), Some(i18n::FORBIDDEN));
-        let table = session.list(kinds[1]).await.unwrap();
+        let options = ListOptions::default();
+        assert_eq!(session.list(kinds[0], &options).await.err(), Some(i18n::FORBIDDEN));
+        assert!(tracker.subscribe().borrow().is_empty());
+        let table = session.list(kinds[1], &options).await.unwrap();
         assert_eq!(table.columns[0].1, FilterKind::None);
-        assert!(table.rows.iter().all(|row| row.details.is_empty()));
+        assert!(table.rows.iter().all(|row| !row.has_details()));
         assert_eq!(
             table
                 .rows
@@ -108,7 +350,8 @@ users:
             ["a", "z"]
         );
 
-        let table = session.list(kinds[0]).await.unwrap();
+        let table = session.list(kinds[0], &options).await.unwrap();
+        assert!(matches!(table.rows[0].actions.as_slice(), [ResourceAction::Yaml { title, .. }] if title == "Node/a"));
         assert_eq!(table.columns.iter().map(|&(_, kind)| kind).collect::<Vec<_>>(), [
             FilterKind::Regex,
             FilterKind::Ip,
@@ -164,6 +407,210 @@ users:
         assert_eq!(detail(0, i18n::CORDON, En), "Yes");
         assert_eq!(detail(0, i18n::CORDON, Ru), "Да");
         assert_eq!(detail(3, i18n::KUBELET, En), "—");
+    });
+    mock.join().unwrap();
+}
+
+#[test]
+fn selected_namespaces_share_one_budget_even_if_the_server_ignores_limit() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let tracker = RequestTracker::default();
+    let events = tracker.subscribe();
+    let mock = thread::spawn(move || {
+        let mut previous = None;
+        for ns in ["alpha", "beta"] {
+            let (mut stream, _) = server.accept().unwrap();
+            {
+                let active = events.borrow();
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].operation, "LIST pods");
+                if let Some(last) = previous.replace(active[0].clone()) {
+                    assert!(!Arc::ptr_eq(&last, &active[0]));
+                }
+            }
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET /api/v1/namespaces/{ns}/pods?")));
+            assert!(request.contains("limit=1 "));
+            assert!(lines.any(|line| line.is_empty()));
+            let body = format!(
+                r#"{{"items":[
+                {{"metadata":{{"namespace":"{ns}","name":"one"}}}},
+                {{"metadata":{{"namespace":"{ns}","name":"two"}}}}
+            ]}}"#
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(
+            Config::new(uri),
+            tracker.for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        let options = ListOptions {
+            namespaces: vec!["alpha".into(), "beta".into()],
+            limit: 2,
+        };
+        let pods = cluster.folders()[0].kinds[0];
+        let table = cluster.list(pods, &options).await.unwrap();
+        assert!(tracker.subscribe().borrow().is_empty());
+        assert!(table.has_more);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells[1].display(En), "alpha");
+        assert_eq!(table.rows[1].cells[1].display(En), "beta");
+    });
+    mock.join().unwrap();
+}
+
+#[test]
+fn workloads_list_all_namespaces_with_filterable_columns_and_details() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = thread::spawn(move || {
+        let pods = r#"{"metadata":{"continue":"next"},"items":[
+            {"metadata":{"namespace":"z","name":"worker"}},
+            {
+            "metadata":{"namespace":"a","name":"worker","creationTimestamp":"2026-03-01T10:00:00Z"},
+            "spec":{"nodeName":"node-1","containers":[{"name":"app","image":"app:v2"}]},
+            "status":{"phase":"Running","podIP":"10.0.1.3",
+                "containerStatuses":[{"name":"app","ready":true,"restartCount":2,"image":"app:v2","imageID":"id"}]}
+        }]}"#;
+        let controller = r#"{"items":[{
+            "metadata":{"namespace":"a","name":"worker"},
+            "spec":{"replicas":3,"selector":{},"template":{"spec":{"containers":[{"name":"app","image":"app:v2"}]}}},
+            "status":{"replicas":3,"readyReplicas":2,"availableReplicas":1}
+        }]}"#;
+        let jobs = r#"{"items":[{
+            "metadata":{"namespace":"a","name":"worker"},
+            "status":{"conditions":[{"type":"Complete","status":"True"}],"succeeded":1,"completionTime":"2026-03-01T11:00:00Z"}
+        }]}"#;
+        let cron_jobs = r#"{"items":[{
+            "metadata":{"namespace":"a","name":"worker"},
+            "spec":{"schedule":"0 * * * *","timeZone":"UTC","suspend":true,"jobTemplate":{}},
+            "status":{"active":[{"name":"worker-1"}],"lastScheduleTime":"2026-03-01T10:00:00Z"}
+        }]}"#;
+        for (path, body) in [
+            ("/api/v1/pods", pods),
+            ("/apis/apps/v1/deployments", controller),
+            ("/apis/apps/v1/replicasets", controller),
+            ("/apis/apps/v1/statefulsets", controller),
+            ("/apis/batch/v1/jobs", jobs),
+            ("/apis/batch/v1/cronjobs", cron_jobs),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET {path}?")), "{request}");
+            assert!(request.contains("limit=100"));
+            assert!(!request.contains("continue="));
+            assert!(lines.any(|line| line.is_empty()));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(
+            Config::new(uri),
+            RequestTracker::default().for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        let [folder] = cluster.folders() else {
+            panic!("expected Workloads")
+        };
+        assert_eq!(En.get(folder.label), "Workloads");
+        assert_eq!(
+            folder
+                .kinds
+                .iter()
+                .map(|k| En.get(k.label))
+                .collect::<Vec<_>>(),
+            [
+                "Pods",
+                "Deployments",
+                "ReplicaSets",
+                "StatefulSets",
+                "Jobs",
+                "CronJobs"
+            ]
+        );
+        for &kind in folder.kinds {
+            assert!(kind.namespaced);
+            let table = cluster.list(kind, &ListOptions::default()).await.unwrap();
+            assert_eq!(table.has_more, kind.id == "pods");
+            for row in &table.rows {
+                assert_eq!(row.cells.len(), table.columns.len());
+                assert!(!row.details.is_empty());
+                assert!(matches!(
+                    row.actions.last(),
+                    Some(ResourceAction::Yaml { .. })
+                ));
+                for ((_, filter), cell) in table.columns.iter().zip(&row.cells) {
+                    match (filter, cell) {
+                        (FilterKind::Regex | FilterKind::Ip, Cell::Value(_)) => {}
+                        (FilterKind::Multi(choices), Cell::Label(label)) => {
+                            assert!(choices.contains(label))
+                        }
+                        (FilterKind::DateRange, Cell::DateTime { .. }) => {}
+                        (FilterKind::DateRange, Cell::Value(missing)) => assert_eq!(missing, "—"),
+                        _ => panic!("{}: incompatible filter {filter:?}", kind.id),
+                    }
+                }
+            }
+            let row = &table.rows[0];
+            let cells = row
+                .cells
+                .iter()
+                .map(|cell| cell.display(En))
+                .collect::<Vec<_>>();
+            assert_eq!(&cells[..2], ["worker", "a"]);
+            let detail = |label| {
+                row.details
+                    .iter()
+                    .find(|(key, _)| *key == label)
+                    .unwrap()
+                    .1
+                    .display(En)
+            };
+            match kind.id {
+                "pods" => {
+                    assert_eq!(row.state, Some(i18n::RUNNING));
+                    assert_eq!(table.rows.len(), 2);
+                    assert_eq!(table.rows[1].cells[1].display(En), "z");
+                    assert_eq!(table.rows[1].cells[2].display(En), "Unknown");
+                    assert_eq!(
+                        &cells[2..],
+                        ["Running", "2", "10.0.1.3", "node-1", "2026-03-01 10:00:00"]
+                    );
+                    assert_eq!(table.columns[4].1, FilterKind::Ip);
+                    assert_eq!(detail(i18n::IMAGES), "app:v2");
+                }
+                "deployments" | "replicasets" | "statefulsets" => {
+                    assert_eq!(row.state, Some(i18n::PARTIAL));
+                    assert_eq!(&cells[2..4], ["2/3", "1"]);
+                    assert_eq!(detail(i18n::IMAGES), "app:v2");
+                }
+                "jobs" => {
+                    assert_eq!(row.state, Some(i18n::SUCCEEDED));
+                    assert_eq!(&cells[2..5], ["0", "1", "0"]);
+                    assert_eq!(detail(i18n::COMPLETED), "2026-03-01 11:00:00");
+                }
+                "cronjobs" => {
+                    assert_eq!(row.state, Some(i18n::SUSPENDED));
+                    assert_eq!(
+                        &cells[2..6],
+                        ["0 * * * *", "Yes", "1", "2026-03-01 10:00:00"]
+                    );
+                    assert_eq!(detail(i18n::TIME_ZONE), "UTC");
+                }
+                _ => panic!("unexpected resource kind"),
+            }
+        }
     });
     mock.join().unwrap();
 }

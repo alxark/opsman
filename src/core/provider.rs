@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::{ConnectionRequests, LogChoice};
 use crate::i18n::{Language, Text};
 
 // Only user-facing messages cross this boundary, never raw SDK errors or credentials.
@@ -11,6 +12,13 @@ pub type Result<T> = std::result::Result<T, Text>;
 pub struct ResourceKind {
     pub id: &'static str,
     pub label: Text,
+    pub namespaced: bool,
+}
+
+pub struct ResourceFolder {
+    pub id: &'static str,
+    pub label: Text,
+    pub kinds: &'static [ResourceKind],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,11 +33,54 @@ pub enum FilterKind {
 pub struct ResourceTable {
     pub columns: &'static [(Text, FilterKind)],
     pub rows: Vec<ResourceRow>,
+    pub has_more: bool,
 }
 
 pub struct ResourceRow {
     pub cells: Vec<Cell>,
     pub details: Vec<(Text, Cell)>,
+    pub actions: Vec<ResourceAction>,
+    pub state: Option<Text>,
+}
+
+impl ResourceRow {
+    pub fn has_details(&self) -> bool {
+        !self.details.is_empty() || !self.actions.is_empty()
+    }
+}
+
+#[async_trait]
+pub trait YamlSource: Send + Sync {
+    async fn load(&self) -> Result<String>;
+}
+
+pub enum ResourceAction {
+    Yaml {
+        title: String,
+        source: Arc<dyn YamlSource>,
+    },
+    Logs {
+        title: String,
+        all_label: Text,
+        choices: Vec<LogChoice>,
+    },
+}
+
+pub const WORKLOAD_PAGE: u32 = 100;
+
+#[derive(Clone)]
+pub struct ListOptions {
+    pub namespaces: Vec<String>,
+    pub limit: u32,
+}
+
+impl Default for ListOptions {
+    fn default() -> Self {
+        Self {
+            namespaces: Vec::new(),
+            limit: WORKLOAD_PAGE,
+        }
+    }
 }
 
 pub enum Cell {
@@ -55,11 +106,13 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     fn icon(&self) -> &'static [u8];
     fn connections(&self) -> Vec<String>;
-    async fn connect(&self, name: &str) -> Result<Arc<dyn Session>>;
+    async fn connect(&self, requests: ConnectionRequests) -> Result<Arc<dyn Session>>;
 }
 
 #[async_trait]
 pub trait Session: Send + Sync {
     fn resources(&self) -> &'static [ResourceKind];
-    async fn list(&self, kind: ResourceKind) -> Result<ResourceTable>;
+    fn folders(&self) -> &'static [ResourceFolder];
+    async fn namespaces(&self) -> Result<Vec<String>>;
+    async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable>;
 }

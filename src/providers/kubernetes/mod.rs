@@ -1,6 +1,9 @@
+mod logs;
 mod resources;
 #[cfg(test)]
 mod tests;
+mod workloads;
+mod yaml;
 
 use std::{sync::Arc, time::Duration};
 
@@ -10,11 +13,31 @@ use kube::{
     config::{KubeConfigOptions, Kubeconfig},
 };
 
-use crate::core::{Provider, Result, Session};
+use crate::core::{ConnectionRequests, Provider, Result, Session};
+use crate::debug;
 use crate::i18n::{self, Text};
 
 pub struct Kubernetes(Kubeconfig);
-struct Cluster(Client);
+struct Cluster {
+    client: Client,
+    requests: ConnectionRequests,
+    log_config: Arc<Config>,
+}
+
+impl Cluster {
+    fn new(mut config: Config, requests: ConnectionRequests) -> Result<Self> {
+        config.connect_timeout = Some(Duration::from_secs(10));
+        config.read_timeout = Some(Duration::from_secs(30));
+        let client = Client::try_from(config.clone()).map_err(client_error)?;
+        // A healthy follow stream can stay silent indefinitely.
+        config.read_timeout = None;
+        Ok(Self {
+            client,
+            requests,
+            log_config: Arc::new(config),
+        })
+    }
+}
 
 impl Kubernetes {
     pub fn load() -> Result<Self> {
@@ -36,25 +59,48 @@ impl Provider for Kubernetes {
         self.0.contexts.iter().map(|c| c.name.clone()).collect()
     }
 
-    async fn connect(&self, name: &str) -> Result<Arc<dyn Session>> {
+    async fn connect(&self, requests: ConnectionRequests) -> Result<Arc<dyn Session>> {
         let options = KubeConfigOptions {
-            context: Some(name.to_owned()),
+            context: Some(requests.name.to_string()),
             ..Default::default()
         };
-        let mut config = Config::from_custom_kubeconfig(self.0.clone(), &options)
+        let config = Config::from_custom_kubeconfig(self.0.clone(), &options)
             .await
             .map_err(|_| i18n::CONTEXT)?;
-        config.connect_timeout = Some(Duration::from_secs(10));
-        config.read_timeout = Some(Duration::from_secs(30));
-        let client = Client::try_from(config).map_err(|_| i18n::CLIENT)?;
+        let cluster = Cluster::new(config, requests)?;
         // A restricted account can list resources without access to /version.
-        match client.apiserver_version().await {
+        match cluster
+            .requests
+            .track("GET version", cluster.client.apiserver_version())
+            .await
+        {
             Ok(_) => {}
             Err(kube::Error::Api(status)) if status.code == 403 => {}
             Err(error) => return Err(api_error(error)),
         }
-        Ok(Arc::new(Cluster(client)))
+        Ok(Arc::new(cluster))
     }
+}
+
+fn valid_label(name: &str) -> bool {
+    name.len() <= 63 && valid_component(name)
+}
+
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+fn client_error(error: kube::Error) -> Text {
+    debug::log(format_args!(
+        "kubernetes client setup failed cause={}",
+        debug::Cause(&error)
+    ));
+    i18n::CLIENT
 }
 
 fn api_error(error: kube::Error) -> Text {
