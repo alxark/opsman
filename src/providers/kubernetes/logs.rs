@@ -9,7 +9,7 @@ use futures_util::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use kube::{
-    Api, Client, Config,
+    Api, Config,
     api::{LogParams, ObjectMeta},
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -64,7 +64,7 @@ pub(super) fn actions(cluster: &Cluster, meta: &ObjectMeta, spec: &PodSpec) -> V
 #[async_trait]
 impl LogSource for PodLogs {
     async fn stream(&self, lines: mpsc::Sender<LogEvent>) -> Result<()> {
-        let client = Client::try_from((*self.config).clone()).map_err(super::client_error)?;
+        let client = super::metered_client((*self.config).clone(), &self.requests)?;
         let api = Api::<Pod>::namespaced(client, &self.namespace);
         let mut params = LogParams {
             container: Some(self.container.clone()),
@@ -316,7 +316,7 @@ fn interrupted_response_keeps_transport_cause_out_of_log_data() {
         write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\nsecret\n\r\n").unwrap();
     });
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let client = Client::try_from(Config::new(uri)).unwrap();
+        let client = kube::Client::try_from(Config::new(uri)).unwrap();
         let api = Api::<Pod>::namespaced(client, "test");
         let reader = api.log_stream("pod", &LogParams::default()).await.unwrap();
         let (tx, mut rx) = mpsc::channel(2);

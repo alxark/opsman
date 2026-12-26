@@ -12,6 +12,17 @@ pub enum Language {
 pub struct Text(&'static str, &'static str);
 
 impl Language {
+    pub fn bytes(self, bytes: u64) -> String {
+        match bytes {
+            0..1024 => format!("{bytes} {}", self.get(BYTES)),
+            1024..1_048_576 => format!("{:.1} {}", bytes as f64 / 1024., self.get(KIB)),
+            1_048_576..1_073_741_824 => {
+                format!("{:.2} {}", bytes as f64 / 1_048_576., self.get(MIB))
+            }
+            _ => format!("{:.2} {}", bytes as f64 / 1_073_741_824., self.get(GIB)),
+        }
+    }
+
     pub fn get(self, text: Text) -> &'static str {
         match self {
             Self::Ru => text.0,
@@ -40,7 +51,7 @@ pub const CLOSE_DETAILS: Text = Text("Закрыть сведения", "Close d
 pub const HELP: Text = Text("Справка", "Help");
 pub const HELP_TITLE: Text = Text("Справка Opsman", "Opsman Help");
 pub const HELP_BODY: Text = Text(
-    "Раскройте подключение и выберите тип ресурса. Для каждого подключения и типа ресурса открывается своя вкладка. \
+    "Нажмите на имя кластера, чтобы открыть обзор, или на стрелку, чтобы раскрыть дерево. Для каждого подключения и типа ресурса открывается своя вкладка. \
      В меню «Вид → Вкладки» выберите расположение вкладок. Кнопка «Обновить» обновляет только активную вкладку. \
      Если подключиться не удалось, сверните и снова раскройте подключение.\n\n\
      Выберите ноду, чтобы открыть сведения. В меню «Вид → Компоновка» выберите вертикальную компоновку для панели справа или горизонтальную для панели снизу.\n\n\
@@ -51,7 +62,7 @@ pub const HELP_BODY: Text = Text(
      Счётчики логов учитывают все сообщения с начала загрузки. Регулярное выражение фильтрует строки в буфере (до 5000 строк или 4 МиБ) и новые сообщения. Включите «Переносить строки», чтобы видеть длинные сообщения по ширине вкладки.\n\n\
      Под заголовками столбцов можно ввести регулярное выражение, IP-адрес или подсеть CIDR, отметить несколько значений или выбрать две даты в календаре. Обе даты включены в диапазон (UTC).\n\n\
      Чтобы изменить размер панели или столбца, перетащите разделитель мышью или выберите его клавишей Tab и используйте стрелки. Для нижней панели сведений используйте ↑ и ↓.",
-    "Expand a connection and select a resource. Each connection and resource type opens in its own tab. \
+    "Click a cluster name for its overview or the arrow to expand the tree. Each connection and resource type opens in its own tab. \
      Use View → Tabs to position tabs. Refresh reloads only the active tab. Collapse and reopen to retry a failed connection.\n\n\
      Select a node to open its details. Under View → Layout, choose Vertical for a pane on the right or Horizontal for a pane below.\n\n\
      Workloads loads up to 100 items. Select namespaces above the table and click Apply. Regex search narrows the available choices. \
@@ -108,14 +119,15 @@ pub const DISCOVERY_FAILED: Text = Text(
     "Could not load connections.",
 );
 pub const CONNECTING: Text = Text("Подключение…", "Connecting…");
+pub const CONNECTED: Text = Text("Подключено", "Connected");
 pub const CONNECT_FAILED: Text = Text("Не удалось подключиться.", "Could not connect.");
 pub const RETRY: Text = Text(
     "Сверните и раскройте для повтора.",
     "Collapse and reopen to retry.",
 );
 pub const SELECT_RESOURCE: Text = Text(
-    "Раскройте подключение и выберите тип ресурса.",
-    "Expand a connection and select a resource type.",
+    "Выберите кластер для обзора или раскройте дерево ресурсов.",
+    "Select a cluster for an overview or expand its resource tree.",
 );
 pub const LOADING: Text = Text("Загрузка…", "Loading…");
 pub const EMPTY: Text = Text("Список пуст.", "No resources found.");
@@ -154,12 +166,41 @@ pub const LOG_FAILED: Text = Text(
     "Could not read the log stream.",
 );
 pub const ACTIVE_REQUESTS: Text = Text("Активные запросы API", "Active API requests");
+pub const API_TRAFFIC: Text = Text("API · с запуска Opsman", "API · since Opsman started");
+pub const COMPLETED_REQUESTS: Text = Text("Выполненные запросы API", "Completed API requests");
+pub const ACCOUNT: Text = Text("Подключение", "Connection");
+pub const REQUESTS: Text = Text("Запросы", "Requests");
+pub const RECEIVED: Text = Text("Получено", "Received");
+pub const SENT: Text = Text("Отправлено", "Sent");
 pub const SECONDS: Text = Text("с", "s");
 pub const ACTIVE: Text = Text("Активных подключений", "Active connections");
 pub const MEMORY: Text = Text("Память Opsman", "Opsman memory");
 pub const MIB: Text = Text("МиБ", "MiB");
+pub const GIB: Text = Text("ГиБ", "GiB");
 
 pub const NODES: Text = Text("Ноды", "Nodes");
+pub const OVERVIEW: Text = Text("Обзор", "Overview");
+pub const CLUSTER: Text = Text("Кластер", "Cluster");
+pub const EXPAND: Text = Text("Раскрыть", "Expand");
+pub const COLLAPSE: Text = Text("Свернуть", "Collapse");
+pub const CAPACITY: Text = Text("Ёмкость", "Capacity");
+pub const ALLOCATABLE: Text = Text("Расход / доступно подам", "Usage / allocatable");
+pub const CLUSTER_MEMORY: Text = Text("Память", "Memory");
+pub const METRICS_UNAVAILABLE: Text = Text("Нет метрик", "Metrics unavailable");
+pub const METRICS_PARTIAL: Text = Text("Неполные метрики", "Incomplete metrics");
+pub const READY_COUNT: Text = Text("Готово", "Ready");
+pub const POD_CONTAINERS_READY: Text = Text("Все контейнеры готовы", "All containers ready");
+pub const NOT_READY_COUNT: Text = Text("Не готовы", "Not ready");
+pub const ENABLED: Text = Text("Включены", "Enabled");
+pub const EVENTS: Text = Text("События", "Events");
+pub const WARNINGS_ONLY: Text = Text("Только предупреждения", "Warnings only");
+pub const LAST_SEEN: Text = Text("Давность", "Last seen");
+pub const EVENT_TYPE: Text = Text("Тип", "Type");
+pub const OBJECT: Text = Text("Объект", "Object");
+pub const REASON: Text = Text("Причина", "Reason");
+pub const MESSAGE: Text = Text("Сообщение", "Message");
+pub const COPY: Text = Text("Копировать", "Copy");
+pub const UPDATED: Text = Text("Обновлено", "Updated");
 pub const NAMESPACES: Text = Text("Неймспейсы", "Namespaces");
 pub const WORKLOADS: Text = Text("Workloads", "Workloads");
 pub const PODS: Text = Text("Pods", "Pods");

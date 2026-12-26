@@ -1,4 +1,5 @@
 mod logs;
+mod overview;
 mod resources;
 #[cfg(test)]
 mod tests;
@@ -8,8 +9,11 @@ mod yaml;
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use http_body::Body as _;
+use http_body_util::BodyExt;
 use kube::{
     Client, Config,
+    client::{Body, ClientBuilder, DynBody},
     config::{KubeConfigOptions, Kubeconfig},
 };
 
@@ -19,6 +23,7 @@ use crate::i18n::{self, Text};
 
 pub struct Kubernetes(Kubeconfig);
 struct Cluster {
+    version: Option<String>,
     client: Client,
     requests: ConnectionRequests,
     log_config: Arc<Config>,
@@ -28,14 +33,54 @@ impl Cluster {
     fn new(mut config: Config, requests: ConnectionRequests) -> Result<Self> {
         config.connect_timeout = Some(Duration::from_secs(10));
         config.read_timeout = Some(Duration::from_secs(30));
-        let client = Client::try_from(config.clone()).map_err(client_error)?;
+        let client = metered_client(config.clone(), &requests)?;
         // A healthy follow stream can stay silent indefinitely.
         config.read_timeout = None;
+        config.disable_compression = true;
         Ok(Self {
+            version: None,
             client,
             requests,
             log_config: Arc::new(config),
         })
+    }
+}
+
+fn metered_client(config: Config, requests: &ConnectionRequests) -> Result<Client> {
+    let outgoing = requests.clone();
+    let incoming = requests.clone();
+    let meter = tower::ServiceBuilder::new()
+        .map_request(move |request: http::Request<Body>| {
+            // kube builds outgoing bodies from a single byte buffer with an exact size.
+            if let Some(size) = request.body().size_hint().exact() {
+                outgoing.sent(size);
+            }
+            request
+        })
+        .map_response(move |response: http::Response<Box<DynBody>>| {
+            let incoming = incoming.clone();
+            response.map(|body| {
+                body.map_frame(move |frame| {
+                    if let Some(data) = frame.data_ref() {
+                        incoming.received(data.len() as u64);
+                    }
+                    frame
+                })
+            })
+        });
+    let compress = !config.disable_compression;
+    let builder = ClientBuilder::try_from(config)
+        .map_err(client_error)?
+        .with_layer(&meter);
+    // Decode outside the meter so it sees compressed DATA frames, not expanded JSON.
+    if compress {
+        let gzip = tower_http::decompression::DecompressionLayer::new()
+            .no_br()
+            .no_deflate()
+            .no_zstd();
+        Ok(builder.with_layer(&gzip).build())
+    } else {
+        Ok(builder.build())
     }
 }
 
@@ -67,14 +112,14 @@ impl Provider for Kubernetes {
         let config = Config::from_custom_kubeconfig(self.0.clone(), &options)
             .await
             .map_err(|_| i18n::CONTEXT)?;
-        let cluster = Cluster::new(config, requests)?;
+        let mut cluster = Cluster::new(config, requests)?;
         // A restricted account can list resources without access to /version.
         match cluster
             .requests
             .track("GET version", cluster.client.apiserver_version())
             .await
         {
-            Ok(_) => {}
+            Ok(info) => cluster.version = Some(info.git_version),
             Err(kube::Error::Api(status)) if status.code == 403 => {}
             Err(error) => return Err(api_error(error)),
         }

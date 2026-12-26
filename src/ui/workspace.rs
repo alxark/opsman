@@ -112,19 +112,26 @@ fn state_counts(states: impl Iterator<Item = Text>) -> Vec<(Text, usize)> {
             counts.push((state, 1));
         }
     }
-    counts.sort_by_key(|&(state, _)| match state {
-        i18n::RUNNING | i18n::HEALTHY => 0,
-        i18n::SUCCEEDED => 1,
-        i18n::PARTIAL | i18n::PENDING => 2,
-        i18n::UNAVAILABLE | i18n::FAILED => 3,
-        i18n::SUSPENDED => 4,
-        _ => 5,
-    });
+    sort_counts(&mut counts);
     counts
 }
 
-fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>) -> Div {
-    let counts = state_counts(states);
+pub(super) fn sort_counts(counts: &mut [(Text, usize)]) {
+    counts.sort_by_key(|&(state, _)| match state {
+        i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED => 0,
+        i18n::SUCCEEDED => 1,
+        i18n::PARTIAL | i18n::PENDING => 2,
+        i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT => 3,
+        i18n::SUSPENDED => 4,
+        _ => 5,
+    });
+}
+
+pub(super) fn stacked_bar(
+    colors: &Palette,
+    lang: Language,
+    counts: &[(Text, usize)],
+) -> (Div, Div, usize) {
     let total: usize = counts.iter().map(|(_, count)| count).sum();
     let mut bar = div()
         .flex()
@@ -133,12 +140,12 @@ fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>)
         .rounded_md()
         .overflow_hidden();
     let mut labels = div().flex().flex_wrap().items_center().gap_1();
-    for (state, count) in counts {
+    for &(state, count) in counts {
         let color = match state {
-            i18n::RUNNING | i18n::HEALTHY => rgb(0x24a574),
+            i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED => rgb(0x24a574),
             i18n::SUCCEEDED => colors.accent,
             i18n::PARTIAL | i18n::PENDING => rgb(0xe4a11b),
-            i18n::UNAVAILABLE | i18n::FAILED => colors.error,
+            i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT => colors.error,
             _ => colors.muted,
         };
         bar = bar.child(
@@ -160,6 +167,11 @@ fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>)
                 .child(format!("{}: {count}", lang.get(state))),
         );
     }
+    (bar, labels, total)
+}
+
+fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>) -> Div {
+    let (bar, labels, total) = stacked_bar(colors, lang, &state_counts(states));
     div()
         .flex()
         .flex_col()

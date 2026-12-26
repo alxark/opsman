@@ -131,31 +131,66 @@ impl Opsman {
 
         for (index, branch) in self.branches.iter().enumerate() {
             let connection = &branch.connection;
+            let selected = self.tabs.overview_active(index);
+            let expanded = branch.expanded;
+            let toggle = lang.get(if expanded {
+                i18n::COLLAPSE
+            } else {
+                i18n::EXPAND
+            });
             tree = tree.child(
-                row(
-                    colors,
-                    (connection.provider.id(), index),
-                    connection.name.clone(),
-                )
-                .aria_level(1)
-                .aria_expanded(branch.expanded)
-                .hover(|style| style.bg(colors.hover))
-                .child(disclosure(colors, branch.expanded))
-                .child(
-                    svg()
-                        .data(connection.provider.icon())
-                        .size(px(21.0))
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(
+                        super::filters::button(
+                            ("expand", index),
+                            colors,
+                            format!("{toggle} {}", connection.name),
+                        )
+                        .aria_expanded(expanded)
                         .flex_none()
-                        .text_color(colors.accent),
-                )
-                .child(
-                    div()
+                        .w(px(26.))
+                        .h(px(34.))
+                        .child(disclosure(colors, expanded))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_expanded(index, !expanded, cx)
+                        })),
+                    )
+                    .child(
+                        row(
+                            colors,
+                            (connection.provider.id(), index),
+                            connection.name.clone(),
+                        )
+                        .aria_level(1)
+                        .aria_expanded(branch.expanded)
+                        .aria_selected(selected)
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle()
-                        .child(connection.name.clone()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
+                        .when(selected, |row| {
+                            row.bg(colors.selection).text_color(colors.selected_text)
+                        })
+                        .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
+                        .child(
+                            svg()
+                                .data(connection.provider.icon())
+                                .size(px(21.0))
+                                .flex_none()
+                                .text_color(colors.accent),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(connection.name.clone()),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.open_overview(index, window, cx),
+                        )),
+                    ),
             );
             if !branch.expanded {
                 continue;

@@ -111,6 +111,7 @@ pub trait Provider: Send + Sync {
 
 #[async_trait]
 pub trait Session: Send + Sync {
+    async fn overview(&self, updates: tokio::sync::mpsc::Sender<super::overview::Update>);
     fn resources(&self) -> &'static [ResourceKind];
     fn folders(&self) -> &'static [ResourceFolder];
     async fn namespaces(&self) -> Result<Vec<String>>;

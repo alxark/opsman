@@ -1,14 +1,175 @@
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     thread,
 };
 
 use super::*;
 use crate::core::{
-    Cell, FilterKind, ListOptions, LogEvent, Registry, RequestTracker, ResourceAction,
+    Cell, FilterKind, ListOptions, LogEvent, Registry, RequestTracker, ResourceAction, Traffic,
 };
 use crate::i18n::Language::{En, Ru};
+
+fn traffic(tracker: &RequestTracker) -> Traffic {
+    tracker.traffic()[&("kubernetes", "test".into())]
+}
+
+#[test]
+fn traffic_counts_only_http_body_bytes_in_both_directions() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(
+        format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let payload = "запрос".as_bytes();
+    let response = "ответ";
+    let mock = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(&socket);
+        assert!(reader.by_ref().lines().any(|line| line.unwrap().is_empty()));
+        let mut body = vec![0; payload.len()];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(body, payload);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    let tracker = RequestTracker::default();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+        let request = http::Request::post("/example?ignored=true")
+            .body(payload.to_vec())
+            .unwrap();
+        let text = cluster
+            .requests
+            .track("POST example", cluster.client.request_text(request))
+            .await
+            .unwrap();
+        assert_eq!(text, response);
+    });
+    mock.join().unwrap();
+    assert_eq!(
+        traffic(&tracker),
+        Traffic {
+            completed: 1,
+            received: response.len() as u64,
+            sent: payload.len() as u64,
+        }
+    );
+}
+
+#[test]
+fn overview_follows_pages_and_keeps_independent_results_on_partial_access() {
+    use crate::core::overview::Update;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap().to_string();
+    let config = Config::new(format!("http://{address}/proxy/hidden").parse().unwrap());
+    let tracker = RequestTracker::default();
+    let active = tracker.subscribe();
+    let mock = thread::spawn(move || {
+        for _ in 0..11 {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut headers = BufReader::new(&socket).lines().map(|line| line.unwrap());
+            let line = headers.next().unwrap();
+            assert!(headers.any(|line| line.is_empty()));
+            assert!(!active.borrow().is_empty());
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .split('?')
+                .next()
+                .unwrap();
+            let (status, body) = match path.strip_prefix("/proxy/hidden").unwrap_or(path) {
+                "/api/v1/namespaces" => ("200 OK", r#"{"items":[{"metadata":{"name":"dev"}}]}"#),
+                "/api/v1/nodes" => (
+                    "200 OK",
+                    r#"{"items":[
+                    {"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"1500m","memory":"1Gi"}}},
+                    {"metadata":{"name":"n2"},"status":{"allocatable":{"cpu":"2","memory":"512Mi"}}}]}"#,
+                ),
+                "/apis/metrics.k8s.io/v1beta1/nodes" => (
+                    "200 OK",
+                    r#"{"items":[
+                    {"metadata":{"name":"n1"},"usage":{"cpu":"500m","memory":"256Mi"}}]}"#,
+                ),
+                "/api/v1/pods" if line.contains("continue=next") => (
+                    "200 OK",
+                    r#"{"items":[
+                    {"status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}]}},
+                    {"status":{"phase":"Succeeded"}}]}"#,
+                ),
+                "/api/v1/pods" => (
+                    "200 OK",
+                    r#"{"metadata":{"continue":"next"},"items":[
+                    {"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}]}"#,
+                ),
+                "/apis/apps/v1/deployments" => (
+                    "200 OK",
+                    r#"{"items":[{"spec":{"replicas":3},"status":{"readyReplicas":2}}]}"#,
+                ),
+                "/apis/apps/v1/replicasets" => (
+                    "403 Forbidden",
+                    r#"{"status":"Failure","code":403,"message":"private","reason":"Forbidden"}"#,
+                ),
+                "/apis/apps/v1/statefulsets"
+                | "/apis/batch/v1/jobs"
+                | "/apis/batch/v1/cronjobs" => ("200 OK", r#"{"items":[]}"#),
+                "/api/v1/events" => (
+                    "200 OK",
+                    r#"{"items":[
+                    {"involvedObject":{"kind":"Service","name":"web"},"lastTimestamp":"2026-01-01T10:00:00Z"},
+                    {"type":"Warning","involvedObject":{"apiVersion":"v1","kind":"Pod","namespace":"dev","name":"worker"},
+                     "series":{"count":7,"lastObservedTime":"2026-01-01T10:01:00Z"}}]}"#,
+                ),
+                other => panic!("unexpected request {other}"),
+            };
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::channel(16);
+        cluster.overview(send).await;
+        let mut updates = 0;
+        while let Some(update) = receive.recv().await {
+            updates += 1;
+            match update {
+                Update::Cluster { endpoint, .. } => assert_eq!(endpoint, address),
+                Update::Namespaces(n) => assert_eq!(n, Ok(1)),
+                Update::Nodes(nodes) => {
+                    let nodes = nodes.unwrap();
+                    assert_eq!((nodes.ready, nodes.total), (1, 2));
+                    assert_eq!(nodes.allocatable.cpu, Some(3.5));
+                    assert_eq!(nodes.allocatable.memory, Some(1_610_612_736.));
+                }
+                Update::Usage(usage) => assert!(matches!(usage, Err(i18n::METRICS_PARTIAL))),
+                Update::Workload(kind, counts) => match kind.id {
+                    "pods" => assert_eq!(counts.unwrap(), [(i18n::HEALTHY, 1), (i18n::NOT_READY_COUNT, 1), (i18n::SUCCEEDED, 1)]),
+                    "deployments" => assert_eq!(counts.unwrap(), [(i18n::PARTIAL, 1)]),
+                    "replicasets" => assert_eq!(counts, Err(i18n::FORBIDDEN)),
+                    _ => assert!(counts.unwrap().is_empty()),
+                },
+                Update::Events(events) => {
+                    let events = events.unwrap();
+                    assert_eq!(events[0].count, 7);
+                    assert!(matches!(&events[0].action, Some(ResourceAction::Yaml { title, .. }) if title == "Pod/dev/worker"));
+                    assert!(events[1].action.is_none());
+                }
+            }
+        }
+        assert_eq!(updates, 11);
+        assert_eq!(traffic(&tracker).completed, 11);
+        assert_eq!(traffic(&tracker).sent, 0);
+        assert!(tracker.subscribe().borrow().is_empty());
+    });
+    mock.join().unwrap();
+}
 
 #[test]
 fn yaml_loads_the_selected_object_on_demand_and_preserves_unknown_fields() {
@@ -87,7 +248,11 @@ fn pod_actions_follow_the_selected_container_before_eof() {
         let (mut stream, _) = server.accept().unwrap();
         let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
         assert!(lines.next().unwrap().starts_with("GET /api/v1/pods?"));
-        assert!(lines.any(|line| line.is_empty()));
+        assert!(
+            lines
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.eq_ignore_ascii_case("accept-encoding: gzip"))
+        );
         let body = r#"{"items":[{"metadata":{"namespace":"dev","name":"app-1"},"spec":{
             "containers":[{"name":"web"},{"name":"proxy"}],
             "initContainers":[{"name":"setup"}],"ephemeralContainers":[{"name":"debug"}]
@@ -105,7 +270,11 @@ fn pod_actions_follow_the_selected_container_before_eof() {
                 && path.contains("container=proxy")
                 && path.contains("tailLines=100")
         );
-        assert!(lines.any(|line| line.is_empty()));
+        assert!(
+            !lines
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.to_ascii_lowercase().starts_with("accept-encoding:"))
+        );
         assert_eq!(events.borrow()[0].operation, "GET pods/log");
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nfirst\r\ns\r\n").unwrap();
         next.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -120,6 +289,7 @@ fn pod_actions_follow_the_selected_container_before_eof() {
         );
         let denied = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"private details"}"#;
         write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{denied}", denied.len()).unwrap();
+        (body.len() + 13 + denied.len()) as u64
     });
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let cluster = Cluster::new(
@@ -140,19 +310,31 @@ fn pod_actions_follow_the_selected_container_before_eof() {
             crate::core::combine_logs(title, vec![choices[1].clone()], En).unwrap();
         assert_eq!(title, "dev/app-1/proxy");
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let before = traffic(&tracker);
+        assert_eq!(before.completed, 1);
         let first = source.clone();
         let reader = tokio::spawn(async move { first.stream(tx).await });
         assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Following)));
         assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Line { text, bytes: 7, .. }) if text == "first"));
+        assert_eq!(traffic(&tracker).completed, 2);
+        assert_eq!(traffic(&tracker).received, before.received + 8);
         assert!(tracker.subscribe().borrow().is_empty());
         resume.send(()).unwrap();
         assert!(matches!(rx.recv().await, Some(crate::core::LogEvent::Line { text, bytes: 6, .. }) if text == "second"));
         reader.await.unwrap().unwrap();
+        assert_eq!(traffic(&tracker).received, before.received + 13);
         let (tx, _) = tokio::sync::mpsc::channel(1);
         assert_eq!(source.stream(tx).await, Err(i18n::POD_LOG_FORBIDDEN));
         assert!(tracker.subscribe().borrow().is_empty());
     });
-    mock.join().unwrap();
+    assert_eq!(
+        traffic(&tracker),
+        Traffic {
+            completed: 3,
+            received: mock.join().unwrap(),
+            sent: 0
+        }
+    );
 }
 
 #[test]
@@ -167,6 +349,7 @@ fn log_reconnect_resumes_without_replaying_the_boundary_or_partial_line() {
         let earlier = "2026-12-24T20:09:39.1Z earlier\n";
         let same = "2026-12-24T20:09:39.987654321Z same\n";
         let next = "2026-12-24T20:09:40Z complete\n";
+        let mut received = 0;
         for resumed in [false, true] {
             let (mut socket, _) = server.accept().unwrap();
             let mut headers = BufReader::new(&socket).lines().map(|line| line.unwrap());
@@ -185,10 +368,12 @@ fn log_reconnect_resumes_without_replaying_the_boundary_or_partial_line() {
                 format!("{earlier}{same}{same}2026-12-24T20:09:40Z comp")
             };
             write!(socket, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n", body.len()).unwrap();
+            received += body.len() as u64;
             if resumed {
                 write!(socket, "0\r\n\r\n").unwrap();
             }
         }
+        received
     });
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let tracker = RequestTracker::default();
@@ -202,6 +387,7 @@ fn log_reconnect_resumes_without_replaying_the_boundary_or_partial_line() {
             panic!("missing logs")
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let before = traffic(&tracker);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             choices[0].source.stream(tx),
@@ -227,8 +413,12 @@ fn log_reconnect_resumes_without_replaying_the_boundary_or_partial_line() {
         assert_eq!(events, ["live", "wait", "retry", "done", "live"]);
         assert_eq!(output, ["earlier", "same", "same", "same", "complete"]);
         assert!(tracker.subscribe().borrow().is_empty());
+        assert_eq!(traffic(&tracker).completed, before.completed + 2);
+        assert_eq!(
+            traffic(&tracker).received,
+            before.received + mock.join().unwrap()
+        );
     });
-    mock.join().unwrap();
 }
 
 #[test]

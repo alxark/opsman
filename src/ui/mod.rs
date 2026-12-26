@@ -1,6 +1,7 @@
 mod details;
 mod filters;
 mod logs;
+mod overview;
 mod sidebar;
 mod status_bar;
 mod tabs;
@@ -221,7 +222,7 @@ impl Opsman {
         Self {
             focus,
             colors,
-            status_bar: StatusBar::new(requests.subscribe(), cx),
+            status_bar: StatusBar::new(requests.clone(), cx),
             requests,
             runtime,
             branches: Vec::new(),
@@ -257,14 +258,16 @@ impl Opsman {
         }
     }
 
-    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn set_expanded(&mut self, index: usize, expanded: bool, cx: &mut Context<Self>) {
         let branch = &mut self.branches[index];
-        branch.expanded = !branch.expanded;
+        branch.expanded = expanded;
         cx.notify();
         if !branch.expanded || matches!(branch.status, Status::Connected(_) | Status::Connecting) {
             return;
         }
         branch.status = Status::Connecting;
+        self.update_overview(index, cx);
+        let branch = &self.branches[index];
         let provider = branch.connection.provider.clone();
         let requests = self
             .requests
@@ -279,6 +282,7 @@ impl Opsman {
                     Ok(session) => Status::Connected(session),
                     Err(error) => Status::Failed(error),
                 };
+                this.update_overview(index, cx);
                 cx.notify();
             });
         })
