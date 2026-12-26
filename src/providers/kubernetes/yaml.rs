@@ -45,12 +45,24 @@ pub(super) fn row<K: Resource<DynamicType = ()>>(
     let meta = item.meta();
     let name = meta.name.as_deref().unwrap_or_default();
     let namespace = meta.namespace.as_deref();
+    let action = action::<K>(cluster, name, namespace, namespaced);
+    let mut row = build(item);
+    row.actions.extend(action);
+    row
+}
+
+pub(super) fn action<K: Resource<DynamicType = ()>>(
+    cluster: &Cluster,
+    name: &str,
+    namespace: Option<&str>,
+    namespaced: bool,
+) -> Option<ResourceAction> {
     if name.len() > 253
         || !name.split('.').all(valid_component)
         || namespace.is_some() != namespaced
         || !namespace.is_none_or(valid_label)
     {
-        return build(item);
+        return None;
     }
     let kind = K::kind(&());
     let title = match namespace {
@@ -64,7 +76,5 @@ pub(super) fn row<K: Resource<DynamicType = ()>>(
         name: name.to_owned(),
         operation: format!("GET {}", K::plural(&())),
     });
-    let mut row = build(item);
-    row.actions.push(ResourceAction::Yaml { title, source });
-    row
+    Some(ResourceAction::Yaml { title, source })
 }

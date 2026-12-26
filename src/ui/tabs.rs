@@ -10,6 +10,7 @@ use super::{
     filters::{Filters, button},
     header,
     logs::LogView,
+    overview::OverviewTab,
     yaml::YamlTab,
 };
 use crate::config::{Layout, Settings};
@@ -39,6 +40,10 @@ impl Tab {
 }
 
 enum Page {
+    Overview {
+        index: usize,
+        view: Entity<OverviewTab>,
+    },
     Table(Box<Tab>),
     Yaml {
         index: usize,
@@ -56,6 +61,7 @@ enum Page {
 impl Page {
     fn label(&self, lang: Language) -> (usize, String) {
         match self {
+            Self::Overview { index, .. } => (*index, lang.get(i18n::OVERVIEW).to_owned()),
             Self::Table(tab) => (tab.index, lang.get(tab.kind.label).to_owned()),
             Self::Yaml { index, title, .. } => (*index, format!("YAML · {title}")),
             Self::Logs { index, title, .. } => {
@@ -67,7 +73,7 @@ impl Page {
     fn table_mut(&mut self) -> Option<&mut Tab> {
         match self {
             Self::Table(tab) => Some(tab),
-            Self::Logs { .. } | Self::Yaml { .. } => None,
+            _ => None,
         }
     }
 }
@@ -80,12 +86,23 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    pub fn overview_active(&self, index: usize) -> bool {
+        matches!(self.items.get(self.active), Some(Page::Overview { index: i, .. }) if *i == index)
+    }
+
+    fn overview_position(&self, index: usize) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|p| matches!(p, Page::Overview { index: i, .. } if *i == index))
+    }
+
     pub fn has_tabs(&self) -> bool {
         !self.items.is_empty()
     }
 
     pub fn active_view(&self) -> Option<gpui::AnyView> {
         match self.items.get(self.active)? {
+            Page::Overview { view, .. } => Some(view.clone().into()),
             Page::Logs { view, .. } => Some(view.clone().into()),
             Page::Yaml { view, .. } => Some(view.clone().into()),
             Page::Table(_) => None,
@@ -95,7 +112,7 @@ impl Tabs {
     pub fn active(&self) -> Option<&Tab> {
         match self.items.get(self.active)? {
             Page::Table(tab) => Some(tab),
-            Page::Logs { .. } | Page::Yaml { .. } => None,
+            _ => None,
         }
     }
 
@@ -159,6 +176,36 @@ impl Tabs {
 }
 
 impl Opsman {
+    pub(super) fn open_overview(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.set_expanded(index, true, cx);
+        if let Some(position) = self.tabs.overview_position(index) {
+            self.tabs.activate(position);
+        } else {
+            let owner = cx.weak_entity();
+            let view = cx.new(|cx| OverviewTab::new(index, owner, cx));
+            self.tabs.items.push(Page::Overview { index, view });
+            self.tabs.activate(self.tabs.items.len() - 1);
+            self.update_overview(index, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_overview(&self, index: usize, cx: &mut Context<Self>) {
+        if let Some(position) = self.tabs.overview_position(index)
+            && let Page::Overview { view, .. } = &self.tabs.items[position]
+        {
+            view.update(cx, |tab, cx| {
+                tab.refresh(&self.branches[index].status, &self.runtime, cx)
+            });
+        }
+    }
+
     fn close_tab(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.close(position);
         self.focus_tab(window, cx);
@@ -246,6 +293,14 @@ impl Opsman {
     }
 
     pub(super) fn refresh_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(Page::Overview { index, .. }) = self.tabs.items.get(self.tabs.active) {
+            if matches!(self.branches[*index].status, Status::Failed(_)) {
+                self.set_expanded(*index, true, cx);
+            } else {
+                self.update_overview(*index, cx);
+            }
+            return;
+        }
         if let Some(Page::Yaml { view, .. }) = self.tabs.items.get(self.tabs.active) {
             view.update(cx, |tab, cx| tab.refresh(&self.runtime, cx));
             return;
@@ -310,6 +365,7 @@ impl Opsman {
         let refresh = lang.get(i18n::REFRESH);
         let colors = &self.colors;
         let panel = match page {
+            Page::Overview { index, .. } => div().id(("overview-panel", *index)),
             Page::Table(tab) => div().id((tab.kind.id, tab.index)),
             Page::Logs { .. } => div().id("log-panel"),
             Page::Yaml { .. } => div().id("yaml-panel"),

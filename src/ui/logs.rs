@@ -110,15 +110,7 @@ impl Stats {
     }
 
     fn size(&self, lang: Language) -> String {
-        match self.bytes {
-            0..1024 => format!("{} {}", self.bytes, lang.get(i18n::BYTES)),
-            1024..1_048_576 => format!("{:.1} {}", self.bytes as f64 / 1024., lang.get(i18n::KIB)),
-            _ => format!(
-                "{:.2} {}",
-                self.bytes as f64 / 1_048_576.,
-                lang.get(i18n::MIB)
-            ),
-        }
+        lang.bytes(self.bytes)
     }
 }
 

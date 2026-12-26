@@ -10,7 +10,7 @@ use crate::core::{
 };
 use crate::i18n;
 
-const NODES: ResourceKind = ResourceKind {
+pub(super) const NODES: ResourceKind = ResourceKind {
     id: "nodes",
     label: i18n::NODES,
     namespaced: false,
@@ -93,6 +93,10 @@ fn node_row(node: Node) -> ResourceRow {
 
 #[async_trait]
 impl Session for Cluster {
+    async fn overview(&self, updates: tokio::sync::mpsc::Sender<crate::core::overview::Update>) {
+        super::overview::load(self, updates).await;
+    }
+
     fn resources(&self) -> &'static [ResourceKind] {
         &[NODES, NAMESPACES]
     }

@@ -15,6 +15,7 @@ use crate::{
 };
 use calendar::Calendar;
 pub(super) use input::{Changed, Input};
+pub(super) use namespaces::{NamespaceFilter, Picker, namespace_filter};
 pub(super) use query::Query;
 
 #[derive(Default)]

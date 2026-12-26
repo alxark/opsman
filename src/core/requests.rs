@@ -1,6 +1,7 @@
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -19,31 +20,87 @@ pub struct ApiRequest {
 
 pub type ActiveRequests = watch::Receiver<Vec<Arc<ApiRequest>>>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub completed: u64,
+    pub received: u64,
+    pub sent: u64,
+}
+
 #[derive(Default)]
-pub struct RequestTracker(watch::Sender<Vec<Arc<ApiRequest>>>);
+struct Counters {
+    completed: AtomicU64,
+    received: AtomicU64,
+    sent: AtomicU64,
+}
+
+type Account = (&'static str, Arc<str>);
+pub type AccountTraffic = BTreeMap<Account, Traffic>;
+
+#[derive(Clone, Default)]
+pub struct RequestTracker {
+    active: watch::Sender<Vec<Arc<ApiRequest>>>,
+    accounts: Arc<Mutex<BTreeMap<Account, Arc<Counters>>>>,
+}
 
 impl RequestTracker {
     pub fn subscribe(&self) -> ActiveRequests {
-        self.0.subscribe()
+        self.active.subscribe()
+    }
+
+    pub fn traffic(&self) -> AccountTraffic {
+        self.accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, counters)| {
+                (
+                    key.clone(),
+                    Traffic {
+                        completed: counters.completed.load(Ordering::Relaxed),
+                        received: counters.received.load(Ordering::Relaxed),
+                        sent: counters.sent.load(Ordering::Relaxed),
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn for_connection(&self, provider: &'static str, name: &str) -> ConnectionRequests {
+        let name: Arc<str> = name.into();
+        let counters = self
+            .accounts
+            .lock()
+            .unwrap()
+            .entry((provider, name.clone()))
+            .or_default()
+            .clone();
         ConnectionRequests {
             provider,
-            name: name.into(),
-            active: self.0.clone(),
+            name,
+            active: self.active.clone(),
+            counters,
         }
     }
 }
 
 #[derive(Clone)]
 pub struct ConnectionRequests {
+    counters: Arc<Counters>,
     provider: &'static str,
     pub name: Arc<str>,
     active: watch::Sender<Vec<Arc<ApiRequest>>>,
 }
 
 impl ConnectionRequests {
+    pub fn received(&self, bytes: u64) {
+        self.counters.received.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn sent(&self, bytes: u64) {
+        self.counters.sent.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     // Only pass operation names, never URLs, parameters or credentials.
     pub async fn track<T, E: std::error::Error + 'static>(
         &self,
@@ -72,6 +129,7 @@ impl ConnectionRequests {
         };
         let result = call.await;
         guard.completed = true;
+        self.counters.completed.fetch_add(1, Ordering::Relaxed);
         if *debug::ENABLED {
             let elapsed = guard.request.started.elapsed().as_millis();
             match &result {
@@ -143,5 +201,34 @@ mod tests {
         assert_eq!(events.borrow()[0].provider, "two");
         drop(third);
         assert!(events.borrow().is_empty());
+        assert!(tracker.traffic().values().all(|t| t.completed == 0));
+    }
+
+    #[test]
+    fn traffic_survives_reconnects_but_not_across_providers() {
+        let tracker = RequestTracker::default();
+        let a = tracker.for_connection("one", "prod");
+        let b = tracker.for_connection("two", "prod");
+        a.received(42);
+        b.sent(8);
+        tracker.for_connection("one", "prod").received(1);
+        let stats = tracker.traffic();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(
+            stats[&("one", "prod".into())],
+            Traffic {
+                completed: 0,
+                received: 43,
+                sent: 0
+            }
+        );
+        assert_eq!(
+            stats[&("two", "prod".into())],
+            Traffic {
+                completed: 0,
+                received: 0,
+                sent: 8
+            }
+        );
     }
 }

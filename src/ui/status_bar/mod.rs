@@ -1,24 +1,28 @@
 mod connections;
 mod memory;
 mod requests;
+mod traffic;
 
 use gpui::{App, Entity, Role, div, prelude::*, px, svg};
 
 use super::{Branch, Palette};
-use crate::core::ActiveRequests;
+use crate::core::RequestTracker;
 use crate::i18n::{self, Language};
 use memory::Memory;
 use requests::Requests;
+use traffic::TrafficView;
 
 pub(super) struct StatusBar {
     requests: Entity<Requests>,
+    traffic: Entity<TrafficView>,
     memory: Entity<Memory>,
 }
 
 impl StatusBar {
-    pub fn new(active: ActiveRequests, cx: &mut App) -> Self {
+    pub fn new(tracker: RequestTracker, cx: &mut App) -> Self {
         Self {
-            requests: cx.new(|cx| Requests::new(active, cx)),
+            requests: cx.new(|cx| Requests::new(tracker.subscribe(), cx)),
+            traffic: cx.new(|cx| TrafficView::new(tracker, cx)),
             memory: cx.new(Memory::new),
         }
     }
@@ -29,13 +33,6 @@ impl StatusBar {
         branches: &[Branch],
         lang: Language,
     ) -> impl IntoElement {
-        let widget = |icon: &'static [u8]| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(svg().data(icon).size(px(16.)).text_color(colors.muted))
-        };
         div()
             .id("status-bar")
             .role(Role::Status)
@@ -53,13 +50,25 @@ impl StatusBar {
             .text_xs()
             .text_color(colors.muted)
             .child(self.requests.clone())
+            .child(self.traffic.clone())
             .child(
-                widget(include_bytes!("../../../assets/icons/connections.svg"))
-                    .child(connections::render(branches, lang)),
+                widget(
+                    colors,
+                    include_bytes!("../../../assets/icons/connections.svg"),
+                )
+                .child(connections::render(branches, lang)),
             )
             .child(
-                widget(include_bytes!("../../../assets/icons/memory.svg"))
+                widget(colors, include_bytes!("../../../assets/icons/memory.svg"))
                     .child(self.memory.clone()),
             )
     }
+}
+
+fn widget(colors: &Palette, icon: &'static [u8]) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(svg().data(icon).size(px(16.)).text_color(colors.muted))
 }

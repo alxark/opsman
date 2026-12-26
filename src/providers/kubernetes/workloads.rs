@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet, StatefulSet},
-    batch::v1::{CronJob, Job},
+    batch::v1::{CronJob, Job, JobStatus},
     core::v1::{Pod, PodSpec},
 };
 use kube::{
@@ -324,6 +324,15 @@ fn pod_row(pod: Pod, cluster: &Cluster) -> ResourceRow {
     row
 }
 
+pub(super) fn replica_state(ready: i32, desired: i32) -> Text {
+    match (ready, desired) {
+        (0, 0) => i18n::INACTIVE,
+        (0, _) => i18n::UNAVAILABLE,
+        (r, d) if r < d || d == 0 => i18n::PARTIAL,
+        _ => i18n::HEALTHY,
+    }
+}
+
 fn replicas(
     meta: ObjectMeta,
     desired: Option<i32>,
@@ -333,23 +342,16 @@ fn replicas(
 ) -> ResourceRow {
     let ready = ready.unwrap_or_default();
     let desired = desired.unwrap_or(1);
-    let state = match (ready, desired) {
-        (0, 0) => i18n::INACTIVE,
-        (0, _) => i18n::UNAVAILABLE,
-        (r, d) if r < d || d == 0 => i18n::PARTIAL,
-        _ => i18n::HEALTHY,
-    };
     workload(
         meta,
-        state,
+        replica_state(ready, desired),
         [Cell::Value(format!("{ready}/{desired}")), count(available)],
         vec![(i18n::IMAGES, images(&spec.unwrap_or_default()))],
     )
 }
 
-fn job_row(job: Job) -> ResourceRow {
-    let status = job.status.unwrap_or_default();
-    let state = status
+pub(super) fn job_state(status: &JobStatus) -> Text {
+    status
         .conditions
         .iter()
         .flatten()
@@ -364,10 +366,14 @@ fn job_row(job: Job) -> ResourceRow {
             i18n::RUNNING
         } else {
             i18n::PENDING
-        });
+        })
+}
+
+fn job_row(job: Job) -> ResourceRow {
+    let status = job.status.unwrap_or_default();
     workload(
         job.metadata,
-        state,
+        job_state(&status),
         [
             count(status.active),
             count(status.succeeded),
