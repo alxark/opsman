@@ -1,4 +1,4 @@
-use gpui::{Context, Div, Role, Window, div, prelude::*, px};
+use gpui::{Context, Div, Pixels, Role, Window, div, prelude::*, px};
 
 use super::{
     Opsman, Settings,
@@ -6,9 +6,17 @@ use super::{
     header,
 };
 use crate::{
+    config::Layout,
     core::{LogChoice, ResourceAction, ResourceTable, combine_logs},
     i18n,
 };
+
+fn field_columns(layout: Layout, available: Pixels) -> u16 {
+    match layout {
+        Layout::Vertical => 1,
+        Layout::Horizontal => ((available / px(176.)) as u16).clamp(1, 3),
+    }
+}
 
 pub(super) struct LogPicker {
     action: usize,
@@ -128,11 +136,14 @@ impl Opsman {
         &self,
         table: &ResourceTable,
         index: usize,
+        available: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let row = table.rows.get(index)?;
         let colors = &self.colors;
-        let lang = cx.global::<Settings>().language;
+        let settings = cx.global::<Settings>();
+        let lang = settings.language;
+        let columns = field_columns(settings.layout, available);
         let title = row.cells.first().map_or_else(
             || lang.get(i18n::DETAILS).to_owned(),
             |name| format!("{} · {}", lang.get(i18n::DETAILS), name.display(lang)),
@@ -246,28 +257,32 @@ impl Opsman {
                                     .children(actions),
                             )
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .children(fields.map(|(key, value)| {
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(176.0))
-                                        .px_3()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(colors.row_border)
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(colors.muted)
-                                                .child(lang.get(key)),
-                                        )
-                                        .child(div().child(value.display(lang).to_owned()))
-                                })),
-                        ),
+                        .child(div().grid().grid_cols(columns).children(fields.map(
+                            |(key, value)| {
+                                div()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(colors.row_border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .child(lang.get(key)),
+                                    )
+                                    .child(div().child(value.display(lang).to_owned()))
+                            },
+                        ))),
                 ),
         )
+    }
+}
+
+#[test]
+fn detail_fields_follow_panel_layout_and_available_width() {
+    assert_eq!(field_columns(Layout::Vertical, px(1200.)), 1);
+    for (width, columns) in [(150., 1), (351., 1), (352., 2), (528., 3), (1200., 3)] {
+        assert_eq!(field_columns(Layout::Horizontal, px(width)), columns);
     }
 }

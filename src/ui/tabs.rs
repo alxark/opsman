@@ -7,35 +7,118 @@ use gpui::{
 
 use super::{
     Opsman, Status,
-    filters::{Filters, button},
+    filters::{Filters, Picker, button},
     header,
     logs::LogView,
     overview::OverviewTab,
     yaml::YamlTab,
 };
 use crate::config::{Layout, Settings};
-use crate::core::{ListOptions, LogSource, ResourceKind, ResourceTable, Result, YamlSource};
-use crate::i18n::{self, Language};
+use crate::core::{
+    ListOptions, LogSource, ResourceKind, ResourceTable, Result, WORKLOAD_PAGE, YamlSource,
+};
+use crate::i18n::{self, Language, Text};
+
+pub(super) struct TabRequest {
+    worker: tokio::task::AbortHandle,
+    _delivery: Task<()>,
+}
+
+impl Drop for TabRequest {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl TabRequest {
+    pub(super) fn new<T: Send + 'static>(
+        request: tokio::task::JoinHandle<Result<T>>,
+        cx: &mut Context<Opsman>,
+        apply: impl FnOnce(&mut Opsman, Result<T>, &mut Context<Opsman>) + 'static,
+    ) -> Self {
+        Self {
+            worker: request.abort_handle(),
+            _delivery: cx.spawn(async move |this, cx| {
+                let result = request.await.unwrap_or(Err(i18n::LIST_FAILED));
+                let _ = this.update(cx, |this, cx| {
+                    apply(this, result, cx);
+                    cx.notify();
+                });
+            }),
+        }
+    }
+}
+
+pub(super) enum Summary {
+    VisibleRows,
+    Loading { _request: TabRequest },
+    All(Result<Vec<(Text, usize)>>),
+}
 
 pub(super) struct Tab {
     pub index: usize,
     pub kind: ResourceKind,
     pub table: Option<Result<ResourceTable>>,
+    pub summary: Summary,
     pub row: Option<usize>,
     pub details_width: Option<Pixels>,
     pub details_height: f32,
     pub log_picker: Option<super::details::LogPicker>,
     pub filters: Filters,
-    pub options: ListOptions,
+    pub page_error: Option<Text>,
     pub rows_scroll: ScrollHandle,
     pub table_scroll: ScrollHandle,
-    _task: Option<Task<()>>,
+    request: Option<TabRequest>,
 }
 
 impl Tab {
     pub fn select_row(&mut self, row: Option<usize>) {
         self.row = row;
         self.log_picker = None;
+    }
+
+    fn receive<T: Send + 'static>(
+        &self,
+        request: tokio::task::JoinHandle<Result<T>>,
+        cx: &mut Context<Opsman>,
+        apply: impl FnOnce(&mut Tab, Result<T>, &mut Context<Opsman>) + 'static,
+    ) -> TabRequest {
+        let (index, kind) = (self.index, self.kind);
+        TabRequest::new(request, cx, move |this, result, cx| {
+            if let Some(position) = this.tabs.position(index, kind)
+                && let Some(tab) = this.tabs.items[position].table_mut()
+            {
+                apply(tab, result, cx);
+            }
+        })
+    }
+
+    fn invalidate_namespace(&mut self, index: usize) {
+        if self.index == index && self.kind.namespaced {
+            self.reset_table();
+        }
+    }
+
+    fn reset_table(&mut self) {
+        self.request = None;
+        self.summary = Summary::VisibleRows;
+        self.table = None;
+        self.page_error = None;
+        self.select_row(None);
+        self.filters.dismiss();
+        self.rows_scroll.set_offset(Default::default());
+    }
+
+    fn append_page(&mut self, result: Result<ResourceTable>) {
+        if let Some(Ok(table)) = &mut self.table {
+            match result {
+                Ok(page) => {
+                    self.page_error = None;
+                    table.append(page);
+                }
+                Err(error) => self.page_error = Some(error),
+            }
+        }
     }
 }
 
@@ -83,6 +166,7 @@ pub(super) struct Tabs {
     items: Vec<Page>,
     active: usize,
     scroll: ScrollHandle,
+    pub namespace_picker: Option<Picker>,
 }
 
 impl Tabs {
@@ -127,6 +211,7 @@ impl Tabs {
     }
 
     fn activate(&mut self, position: usize) {
+        self.namespace_picker = None;
         if let Some(tab) = self.active_mut() {
             tab.filters.dismiss();
             tab.log_picker = None;
@@ -146,21 +231,23 @@ impl Tabs {
             index,
             kind,
             table: None,
+            summary: Summary::VisibleRows,
             row: None,
             details_width: None,
             details_height: 0.45,
             log_picker: None,
             filters: Filters::default(),
-            options: ListOptions::default(),
+            page_error: None,
             rows_scroll: ScrollHandle::new(),
             table_scroll: ScrollHandle::new(),
-            _task: None,
+            request: None,
         })));
         self.activate(self.items.len() - 1);
         true
     }
 
     fn close(&mut self, position: usize) {
+        self.namespace_picker = None;
         self.items.remove(position);
         if position < self.active || self.active == self.items.len() {
             self.active = self.active.saturating_sub(1);
@@ -176,6 +263,42 @@ impl Tabs {
 }
 
 impl Opsman {
+    pub(super) fn select_namespace(
+        &mut self,
+        index: usize,
+        namespace: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let branch = &mut self.branches[index];
+        if branch.subtype == namespace {
+            return;
+        }
+        branch.subtype = namespace;
+        for page in &mut self.tabs.items {
+            match page {
+                Page::Table(tab) => tab.invalidate_namespace(index),
+                Page::Overview { index: i, view } if *i == index => {
+                    view.update(cx, |tab, _| tab.invalidate());
+                }
+                _ => {}
+            }
+        }
+        self.load_active_if_needed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn load_active_if_needed(&mut self, cx: &mut Context<Self>) {
+        match self.tabs.items.get(self.tabs.active) {
+            Some(Page::Overview { index, view }) if view.read(cx).stale => {
+                self.update_overview(*index, cx);
+            }
+            Some(Page::Table(tab)) if tab.table.is_none() && tab.request.is_none() => {
+                self.load_table(false, cx);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn open_overview(
         &mut self,
         index: usize,
@@ -191,8 +314,8 @@ impl Opsman {
             let view = cx.new(|cx| OverviewTab::new(index, owner, cx));
             self.tabs.items.push(Page::Overview { index, view });
             self.tabs.activate(self.tabs.items.len() - 1);
-            self.update_overview(index, cx);
         }
+        self.load_active_if_needed(cx);
         cx.notify();
     }
 
@@ -201,13 +324,15 @@ impl Opsman {
             && let Page::Overview { view, .. } = &self.tabs.items[position]
         {
             view.update(cx, |tab, cx| {
-                tab.refresh(&self.branches[index].status, &self.runtime, cx)
+                let branch = &self.branches[index];
+                tab.refresh(&branch.status, branch.subtype.clone(), &self.runtime, cx)
             });
         }
     }
 
     fn close_tab(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.close(position);
+        self.load_active_if_needed(cx);
         self.focus_tab(window, cx);
         cx.notify();
     }
@@ -232,6 +357,7 @@ impl Opsman {
         if needs_load {
             self.refresh_tab(cx);
         } else {
+            self.load_active_if_needed(cx);
             cx.notify();
         }
     }
@@ -263,7 +389,7 @@ impl Opsman {
         cx.notify();
     }
 
-    fn focus_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.items.get(self.tabs.active) {
             Some(Page::Yaml { view, .. }) => window.focus(&view.read(cx).focus.clone(), cx),
             _ => window.focus(&self.focus, cx),
@@ -311,6 +437,10 @@ impl Opsman {
             cx.notify();
             return;
         }
+        self.load_table(false, cx);
+    }
+
+    pub(super) fn load_table(&mut self, append: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.active_mut() else {
             return;
         };
@@ -320,35 +450,58 @@ impl Opsman {
             return;
         };
         let session = session.clone();
-        let columns = tab
-            .table
-            .take()
-            .and_then(|result| result.ok())
-            .map(|table| table.columns);
-        tab.select_row(None);
-        tab.filters.dismiss();
-        let options = tab.options.clone();
+        let options = if append {
+            let Some(Ok(table)) = &mut tab.table else {
+                return;
+            };
+            if tab.request.is_some() || tab.filters.error().is_some() {
+                return;
+            }
+            if !table.buffered.is_empty() {
+                table.reveal_buffered(WORKLOAD_PAGE);
+                cx.notify();
+                return;
+            }
+            let Some(next) = &table.next else { return };
+            next.clone()
+        } else {
+            tab.reset_table();
+            let namespace = self.branches[index]
+                .subtype
+                .as_deref()
+                .filter(|_| kind.namespaced);
+            tab.summary = match session.clone().summary(kind, namespace) {
+                Some(query) => Summary::Loading {
+                    _request: tab.receive(self.runtime.spawn(query), cx, |tab, mut result, _| {
+                        if let Ok(counts) = &mut result {
+                            super::workspace::sort_counts(counts);
+                        }
+                        tab.summary = Summary::All(result);
+                    }),
+                },
+                None => Summary::VisibleRows,
+            };
+            ListOptions {
+                namespace: namespace.map(str::to_owned),
+                ..Default::default()
+            }
+        };
+        tab.page_error = None;
         let request = self
             .runtime
             .spawn(async move { session.list(kind, &options).await });
-        // The tab owns the task, so closing it cancels delivery even if the same resource reopens.
-        tab._task = Some(cx.spawn(async move |this, cx| {
-            let result = request.await.unwrap_or(Err(i18n::LIST_FAILED));
-            let _ = this.update(cx, |this, cx| {
-                let Some(position) = this.tabs.position(index, kind) else {
-                    return;
-                };
-                let Some(tab) = this.tabs.items[position].table_mut() else {
-                    return;
-                };
+        tab.request = Some(tab.receive(request, cx, move |tab, result, cx| {
+            tab.request = None;
+            if append {
+                tab.append_page(result);
+            } else {
                 if let Ok(table) = &result
-                    && columns != Some(table.columns)
+                    && tab.filters.columns != table.columns
                 {
                     tab.filters = Filters::new(table, cx);
                 }
                 tab.table = Some(result);
-                cx.notify();
-            });
+            }
         }));
         cx.notify();
     }
@@ -360,7 +513,12 @@ impl Opsman {
     ) -> Option<Stateful<Div>> {
         let page = self.tabs.items.get(self.tabs.active)?;
         let (index, label) = page.label(lang);
-        let connection = &self.branches[index].connection.name;
+        let branch = &self.branches[index];
+        let connection = &branch.connection.name;
+        let namespace = branch
+            .subtype
+            .as_deref()
+            .unwrap_or(lang.get(i18n::ALL_NAMESPACES));
         let tab = self.tabs.active();
         let refresh = lang.get(i18n::REFRESH);
         let colors = &self.colors;
@@ -371,7 +529,7 @@ impl Opsman {
             Page::Yaml { .. } => div().id("yaml-panel"),
         }
         .role(Role::TabPanel)
-        .aria_label(format!("{connection} / {label}"))
+        .aria_label(format!("{connection} / {namespace} / {label}"))
         .flex_1()
         .min_h_0()
         .min_w_0()
@@ -390,6 +548,10 @@ impl Opsman {
                     .text_color(colors.muted)
                     .child(connection.clone()),
             )
+            .when(matches!(branch.status, Status::Connected(_)), |bar| {
+                bar.child(div().text_color(colors.separator).child("/"))
+                    .child(self.namespace_select(index, lang, cx))
+            })
             .child(div().text_color(colors.separator).child("/"))
             .child(
                 div()
@@ -400,10 +562,7 @@ impl Opsman {
             )
             .child(div().flex_1())
             .when(
-                tab.is_some_and(|tab| {
-                    matches!(tab.table, Some(Ok(_)))
-                        && (tab.filters.active() || !tab.options.namespaces.is_empty())
-                }),
+                tab.is_some_and(|tab| matches!(tab.table, Some(Ok(_))) && tab.filters.active()),
                 |bar| bar.child(self.reset_button(lang, cx)),
             )
             .when(tab.is_none_or(|tab| tab.table.is_some()), |bar| {
@@ -416,7 +575,8 @@ impl Opsman {
                         .text_color(colors.accent)
                         .child("↻")
                         .child(refresh)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.branches[index].namespaces = None;
                             this.focus_tab(window, cx);
                             this.refresh_tab(cx);
                         })),
@@ -501,6 +661,7 @@ impl Opsman {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.tabs.activate(position);
+                    this.load_active_if_needed(cx);
                     this.focus_tab(window, cx);
                     cx.notify();
                 }));
@@ -551,6 +712,76 @@ mod tests {
         label: i18n::NODES,
         namespaced: false,
     };
+    const PODS: ResourceKind = ResourceKind {
+        id: "pods",
+        label: i18n::PODS,
+        namespaced: true,
+    };
+
+    #[test]
+    fn switching_namespace_invalidates_only_scoped_tabs_of_that_connection() {
+        let mut tabs = Tabs::default();
+        for (index, kind) in [(0, PODS), (0, NODES), (1, PODS)] {
+            tabs.open(index, kind);
+            let tab = tabs.active_mut().unwrap();
+            tab.table = Some(Ok(ResourceTable {
+                columns: &[],
+                rows: vec![],
+                next: Some(ListOptions::default()),
+                buffered: Default::default(),
+            }));
+            tab.summary = Summary::All(Ok(vec![(i18n::HEALTHY, 1)]));
+            tab.page_error = Some(i18n::FORBIDDEN);
+            tab.select_row(Some(0));
+        }
+        for page in &mut tabs.items {
+            let tab = page.table_mut().unwrap();
+            tab.invalidate_namespace(0);
+            let stale = tab.index == 0 && tab.kind == PODS;
+            assert_eq!(tab.table.is_none(), stale);
+            assert_eq!(matches!(tab.summary, Summary::VisibleRows), stale);
+            assert_eq!(tab.page_error.is_none(), stale);
+            assert_eq!(tab.row.is_none(), stale);
+        }
+    }
+
+    #[test]
+    fn appending_a_page_keeps_selection_and_errors_leave_the_cursor_retryable() {
+        use crate::core::{Cell, ResourceRow};
+
+        let page = |name: &str, next| ResourceTable {
+            columns: &[],
+            rows: vec![ResourceRow {
+                cells: vec![Cell::Value(name.into())],
+                details: vec![],
+                actions: vec![],
+                state: None,
+            }],
+            next,
+            buffered: Default::default(),
+        };
+        let mut tabs = Tabs::default();
+        tabs.open(0, PODS);
+        let tab = tabs.active_mut().unwrap();
+        tab.table = Some(Ok(page("first", Some(ListOptions::default()))));
+        tab.summary = Summary::All(Ok(vec![(i18n::HEALTHY, 300)]));
+        tab.select_row(Some(0));
+        tab.append_page(Err(i18n::FORBIDDEN));
+        assert_eq!(tab.page_error, Some(i18n::FORBIDDEN));
+        let table = tab.table.as_ref().unwrap().as_ref().unwrap();
+        assert!(table.has_more());
+        assert_eq!(table.rows.len(), 1);
+        tab.append_page(Ok(page("second", None)));
+        assert_eq!(tab.page_error, None);
+        assert_eq!(tab.row, Some(0));
+        assert!(
+            matches!(&tab.summary, Summary::All(Ok(counts)) if counts == &[(i18n::HEALTHY, 300)])
+        );
+        let table = tab.table.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells[0].display(Language::En), "first");
+        assert!(!table.has_more());
+    }
 
     #[test]
     fn tabs_are_unique_per_connection_and_resource_and_keep_their_state() {

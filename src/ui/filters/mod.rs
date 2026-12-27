@@ -15,7 +15,7 @@ use crate::{
 };
 use calendar::Calendar;
 pub(super) use input::{Changed, Input};
-pub(super) use namespaces::{NamespaceFilter, Picker, namespace_filter};
+pub(super) use namespaces::Picker;
 pub(super) use query::Query;
 
 #[derive(Default)]
@@ -26,15 +26,18 @@ struct Field {
 
 #[derive(Default)]
 pub(super) struct Filters {
+    pub columns: &'static [(Text, FilterKind)],
     fields: Vec<Field>,
     open: Option<usize>,
     calendar: Calendar,
-    picker: Option<namespaces::Picker>,
 }
 
 impl Filters {
     pub fn new(table: &ResourceTable, cx: &mut Context<Opsman>) -> Self {
-        let mut filters = Self::default();
+        let mut filters = Self {
+            columns: table.columns,
+            ..Default::default()
+        };
         if table
             .columns
             .iter()
@@ -70,7 +73,7 @@ impl Filters {
     }
 
     pub fn dismiss(&mut self) -> bool {
-        self.picker.take().is_some() || self.open.take().is_some()
+        self.open.take().is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -94,7 +97,7 @@ impl Filters {
     }
 }
 
-fn filter_popup(id: &'static str, colors: &Palette) -> Stateful<Div> {
+pub(super) fn filter_popup(id: &'static str, colors: &Palette) -> Stateful<Div> {
     div()
         .id(id)
         .occlude()
@@ -209,12 +212,7 @@ impl Opsman {
                 {
                     selected.filters = Filters::new(table, cx);
                     window.focus(&this.focus, cx);
-                    if selected.options.namespaces.is_empty() {
-                        cx.notify();
-                    } else {
-                        selected.options = Default::default();
-                        this.refresh_tab(cx);
-                    }
+                    cx.notify();
                 }
             }))
     }

@@ -31,8 +31,24 @@ impl Language {
     }
 }
 
-pub const QUIT: Text = Text("Завершить Opsman", "Quit Opsman");
+pub const QUIT: Text = Text("Завершить OpsMan", "Quit OpsMan");
 pub const FILE: Text = Text("Файл", "File");
+pub const SETTINGS: Text = Text("Настройки", "Settings");
+pub const APPEARANCE: Text = Text("Оформление", "Appearance");
+pub const WORKSPACE: Text = Text("Рабочая область", "Workspace");
+pub const THEME_HINT: Text = Text("Цветовая схема всех окон.", "Color scheme for all windows.");
+pub const LANGUAGE_HINT: Text = Text(
+    "Язык меню и интерфейса.",
+    "Language for menus and interface text.",
+);
+pub const LAYOUT_HINT: Text = Text(
+    "Панель сведений справа или снизу от таблицы.",
+    "Show resource details to the right of the table or below it.",
+);
+pub const TABS_HINT: Text = Text(
+    "Вкладки слева или сверху от содержимого.",
+    "Show tabs to the left of the content or above it.",
+);
 pub const CLOSE: Text = Text("Закрыть окно", "Close Window");
 pub const VIEW: Text = Text("Вид", "View");
 pub const THEME: Text = Text("Тема", "Theme");
@@ -49,14 +65,14 @@ pub const HORIZONTAL: Text = Text("Горизонтальная", "Horizontal");
 pub const DETAILS: Text = Text("Сведения", "Details");
 pub const CLOSE_DETAILS: Text = Text("Закрыть сведения", "Close details");
 pub const HELP: Text = Text("Справка", "Help");
-pub const HELP_TITLE: Text = Text("Справка Opsman", "Opsman Help");
+pub const HELP_TITLE: Text = Text("Справка OpsMan", "OpsMan Help");
 pub const HELP_BODY: Text = Text(
     "Нажмите на имя кластера, чтобы открыть обзор, или на стрелку, чтобы раскрыть дерево. Для каждого подключения и типа ресурса открывается своя вкладка. \
      В меню «Вид → Вкладки» выберите расположение вкладок. Кнопка «Обновить» обновляет только активную вкладку. \
      Если подключиться не удалось, сверните и снова раскройте подключение.\n\n\
      Выберите ноду, чтобы открыть сведения. В меню «Вид → Компоновка» выберите вертикальную компоновку для панели справа или горизонтальную для панели снизу.\n\n\
-     Workloads загружает до 100 объектов. Выберите неймспейсы над таблицей и нажмите «Применить». Поиск по регулярному выражению сужает список вариантов. \
-     Статистика учитывает только видимые строки. «Показать ещё» увеличивает лимит на 100. Нажмите на строку, чтобы увидеть подробности.\n\n\
+     Выберите неймспейс рядом с именем кластера в заголовке вкладки или вернитесь к «Все неймспейсы». Выбор действует на обзор, события, Workloads и запросы томов (PVC). Тома и классы видны для всего кластера. Открытые логи и YAML остаются привязаны к исходному объекту.\n\n\
+     Таблицы Workloads и хранилища загружаются по 100 объектов. Прокрутите список вниз, чтобы загрузить следующие. Сводки Pods и хранилища учитывают всю выборку независимо от фильтров столбцов. Нажмите на строку, чтобы увидеть подробности.\n\n\
      Нажмите «YAML ↗» в сведениях о ресурсе, чтобы открыть его актуальное определение только для чтения. Выделите текст и нажмите ⌘C, чтобы скопировать его.\n\n\
      В карточке пода нажмите «Логи». Можно выбрать все контейнеры или отметить нужные. Вкладка показывает последние 100 строк каждого контейнера и новые сообщения. В общем потоке строки подписаны именем контейнера.\n\n\
      Счётчики логов учитывают все сообщения с начала загрузки. Регулярное выражение фильтрует строки в буфере (до 5000 строк или 4 МиБ) и новые сообщения. Включите «Переносить строки», чтобы видеть длинные сообщения по ширине вкладки.\n\n\
@@ -65,8 +81,8 @@ pub const HELP_BODY: Text = Text(
     "Click a cluster name for its overview or the arrow to expand the tree. Each connection and resource type opens in its own tab. \
      Use View → Tabs to position tabs. Refresh reloads only the active tab. Collapse and reopen to retry a failed connection.\n\n\
      Select a node to open its details. Under View → Layout, choose Vertical for a pane on the right or Horizontal for a pane below.\n\n\
-     Workloads loads up to 100 items. Select namespaces above the table and click Apply. Regex search narrows the available choices. \
-     Statistics reflect only visible rows. Show more increases the limit by 100. Select a row to see its details.\n\n\
+     Choose a namespace next to the cluster name in the tab header, or switch back to All namespaces. This scopes the overview, events, workloads and persistent volume claims. Volumes and classes are cluster-wide. Open logs and YAML stay linked to their original objects.\n\n\
+     Workloads and Storage load up to 100 items at a time. Scroll down to load the next page. Pods and Storage summaries cover all matching resources regardless of column filters. Select a row for details.\n\n\
      Choose YAML ↗ in resource details to view the current definition in a read-only tab. Select text and press ⌘C to copy it.\n\n\
      Choose Logs in pod details, then select specific containers or all containers. The tab follows each stream from its last 100 lines. Merged lines are prefixed with the container name.\n\n\
      Log totals count all messages since loading started. The regex filters buffered lines (up to 5,000 lines or 4 MiB) and incoming messages. Enable Wrap lines to fit long messages to the tab width.\n\n\
@@ -166,7 +182,7 @@ pub const LOG_FAILED: Text = Text(
     "Could not read the log stream.",
 );
 pub const ACTIVE_REQUESTS: Text = Text("Активные запросы API", "Active API requests");
-pub const API_TRAFFIC: Text = Text("API · с запуска Opsman", "API · since Opsman started");
+pub const API_TRAFFIC: Text = Text("API · с запуска OpsMan", "API · since OpsMan started");
 pub const COMPLETED_REQUESTS: Text = Text("Выполненные запросы API", "Completed API requests");
 pub const ACCOUNT: Text = Text("Подключение", "Connection");
 pub const REQUESTS: Text = Text("Запросы", "Requests");
@@ -174,7 +190,7 @@ pub const RECEIVED: Text = Text("Получено", "Received");
 pub const SENT: Text = Text("Отправлено", "Sent");
 pub const SECONDS: Text = Text("с", "s");
 pub const ACTIVE: Text = Text("Активных подключений", "Active connections");
-pub const MEMORY: Text = Text("Память Opsman", "Opsman memory");
+pub const MEMORY: Text = Text("Память OpsMan", "OpsMan memory");
 pub const MIB: Text = Text("МиБ", "MiB");
 pub const GIB: Text = Text("ГиБ", "GiB");
 
@@ -203,7 +219,46 @@ pub const COPY: Text = Text("Копировать", "Copy");
 pub const UPDATED: Text = Text("Обновлено", "Updated");
 pub const NAMESPACES: Text = Text("Неймспейсы", "Namespaces");
 pub const WORKLOADS: Text = Text("Workloads", "Workloads");
+pub const STORAGE: Text = Text("Хранилище", "Storage");
+pub const PVC: Text = Text("Запросы томов (PVC)", "Persistent Volume Claims");
+pub const PV: Text = Text("Постоянные тома (PV)", "Persistent Volumes");
+pub const STORAGE_CLASSES: Text = Text("Классы хранения", "Storage Classes");
+pub const ATTRIBUTES_CLASSES: Text = Text("Классы атрибутов томов", "Volume Attributes Classes");
+pub const BOUND: Text = Text("Привязано", "Bound");
+pub const LOST: Text = Text("Потеряно", "Lost");
+pub const RELEASED: Text = Text("Освобождено", "Released");
+pub const TERMINATING: Text = Text("Удаление", "Terminating");
+pub const REQUESTED: Text = Text("Запрошено", "Requested");
+pub const ALLOCATED: Text = Text("Выделено", "Allocated");
+pub const VOLUME: Text = Text("Том", "Volume");
+pub const CLAIM: Text = Text("Запрос тома", "Claim");
+pub const STORAGE_CLASS: Text = Text("Класс хранения", "Storage class");
+pub const ACCESS_MODES: Text = Text("Режимы доступа", "Access modes");
+pub const VOLUME_MODE: Text = Text("Режим тома", "Volume mode");
+pub const RECLAIM_POLICY: Text = Text("Политика возврата", "Reclaim policy");
+pub const ATTRIBUTES_CLASS: Text = Text("Класс атрибутов тома", "Volume attributes class");
+pub const CURRENT_ATTRIBUTES: Text = Text("Текущий класс атрибутов", "Current attributes class");
+pub const MODIFY_STATUS: Text = Text("Изменение атрибутов", "Modify volume status");
+pub const RESIZE_STATUS: Text = Text("Изменение размера", "Resize status");
+pub const DATA_SOURCE: Text = Text("Источник данных", "Data source");
+pub const CONDITION: Text = Text("Состояние", "Condition");
+pub const LABELS: Text = Text("Метки", "Labels");
+pub const ANNOTATIONS: Text = Text("Аннотации", "Annotations");
+pub const FINALIZERS: Text = Text("Финализаторы", "Finalizers");
+pub const CSI_DRIVER: Text = Text("Драйвер CSI", "CSI driver");
+pub const VOLUME_HANDLE: Text = Text("Идентификатор тома", "Volume handle");
+pub const FS_TYPE: Text = Text("Файловая система", "Filesystem type");
+pub const MOUNT_OPTIONS: Text = Text("Параметры монтирования", "Mount options");
+pub const NODE_AFFINITY: Text = Text("Привязка к нодам", "Node affinity");
+pub const PROVISIONER: Text = Text("Поставщик томов", "Provisioner");
+pub const DEFAULT_CLASS: Text = Text("По умолчанию", "Default");
+pub const OTHER_CLASSES: Text = Text("Остальные", "Non-default");
+pub const BINDING_MODE: Text = Text("Режим привязки", "Binding mode");
+pub const EXPANSION: Text = Text("Расширение тома", "Allow expansion");
+pub const PARAMETERS: Text = Text("Параметры", "Parameters");
+pub const ALLOWED_TOPOLOGIES: Text = Text("Допустимые топологии", "Allowed topologies");
 pub const PODS: Text = Text("Pods", "Pods");
+pub const TOTAL_PODS: Text = Text("Всего подов", "Total pods");
 pub const DEPLOYMENTS: Text = Text("Deployments", "Deployments");
 pub const REPLICA_SETS: Text = Text("ReplicaSets", "ReplicaSets");
 pub const STATEFUL_SETS: Text = Text("StatefulSets", "StatefulSets");
@@ -218,10 +273,12 @@ pub const PARTIAL: Text = Text("Частично готовы", "Partially ready
 pub const INACTIVE: Text = Text("Неактивны", "Inactive");
 pub const UNAVAILABLE: Text = Text("Недоступны", "Unavailable");
 pub const IDLE: Text = Text("Ожидают запуска", "Idle");
-pub const APPLY: Text = Text("Применить", "Apply");
+pub const ALL_NAMESPACES: Text = Text("Все неймспейсы", "All namespaces");
 pub const TOTAL: Text = Text("Всего", "Total");
 pub const PARTIAL_LIST: Text = Text("Неполная выборка", "Partial list");
-pub const SHOW_MORE: Text = Text("Показать ещё", "Show more");
+pub const LOADING_MORE: Text = Text("Загружаем данные…", "Loading more…");
+pub const RETRY_PAGE: Text = Text("Повторить", "Retry");
+pub const PAGE_EXPIRED: Text = Text("Срок действия выборки истёк.", "The list snapshot expired.");
 pub const NODE: Text = Text("Нода", "Node");
 pub const RESTARTS: Text = Text("Перезапуски", "Restarts");
 pub const IMAGES: Text = Text("Образы", "Images");

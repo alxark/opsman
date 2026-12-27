@@ -1,19 +1,13 @@
-use std::fmt::Debug;
-
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet, StatefulSet},
     batch::v1::{CronJob, Job, JobStatus},
     core::v1::{Pod, PodSpec},
 };
-use kube::{
-    Api, Resource,
-    api::{ListParams, ObjectMeta},
-};
-use serde::de::DeserializeOwned;
+use kube::api::ObjectMeta;
 
 use super::{
-    Cluster, api_error,
-    resources::{timestamp, value},
+    Cluster,
+    resources::{CREATED, NAME, NAMESPACE, table, timestamp, value},
 };
 use crate::core::ListOptions;
 use crate::core::{
@@ -21,7 +15,7 @@ use crate::core::{
 };
 use crate::i18n::{self, Text};
 
-const PODS: ResourceKind = ResourceKind {
+pub(super) const PODS: ResourceKind = ResourceKind {
     id: "pods",
     label: i18n::PODS,
     namespaced: true,
@@ -65,9 +59,6 @@ pub(super) const WORKLOADS: ResourceFolder = ResourceFolder {
     ],
 };
 
-const NAME: (Text, FilterKind) = (i18n::NAME, FilterKind::Regex);
-const NAMESPACE: (Text, FilterKind) = (i18n::NAMESPACE, FilterKind::Regex);
-const CREATED: (Text, FilterKind) = (i18n::CREATED, FilterKind::DateRange);
 const REPLICA_COLUMNS: &[(Text, FilterKind)] = &[
     NAME,
     NAMESPACE,
@@ -92,6 +83,7 @@ pub(super) async fn list(
         PODS => {
             table(
                 cluster,
+                kind,
                 options,
                 &[
                     NAME,
@@ -107,50 +99,69 @@ pub(super) async fn list(
             .await
         }
         DEPLOYMENTS => {
-            table(cluster, options, REPLICA_COLUMNS, |item: Deployment| {
-                let spec = item.spec.unwrap_or_default();
-                let status = item.status.unwrap_or_default();
-                replicas(
-                    item.metadata,
-                    spec.replicas,
-                    status.ready_replicas,
-                    status.available_replicas,
-                    spec.template.spec,
-                )
-            })
+            table(
+                cluster,
+                kind,
+                options,
+                REPLICA_COLUMNS,
+                |item: Deployment| {
+                    let spec = item.spec.unwrap_or_default();
+                    let status = item.status.unwrap_or_default();
+                    replicas(
+                        item.metadata,
+                        spec.replicas,
+                        status.ready_replicas,
+                        status.available_replicas,
+                        spec.template.spec,
+                    )
+                },
+            )
             .await
         }
         REPLICA_SETS => {
-            table(cluster, options, REPLICA_COLUMNS, |item: ReplicaSet| {
-                let spec = item.spec.unwrap_or_default();
-                let status = item.status.unwrap_or_default();
-                replicas(
-                    item.metadata,
-                    spec.replicas,
-                    status.ready_replicas,
-                    status.available_replicas,
-                    spec.template.and_then(|t| t.spec),
-                )
-            })
+            table(
+                cluster,
+                kind,
+                options,
+                REPLICA_COLUMNS,
+                |item: ReplicaSet| {
+                    let spec = item.spec.unwrap_or_default();
+                    let status = item.status.unwrap_or_default();
+                    replicas(
+                        item.metadata,
+                        spec.replicas,
+                        status.ready_replicas,
+                        status.available_replicas,
+                        spec.template.and_then(|t| t.spec),
+                    )
+                },
+            )
             .await
         }
         STATEFUL_SETS => {
-            table(cluster, options, REPLICA_COLUMNS, |item: StatefulSet| {
-                let spec = item.spec.unwrap_or_default();
-                let status = item.status.unwrap_or_default();
-                replicas(
-                    item.metadata,
-                    spec.replicas,
-                    status.ready_replicas,
-                    status.available_replicas,
-                    spec.template.spec,
-                )
-            })
+            table(
+                cluster,
+                kind,
+                options,
+                REPLICA_COLUMNS,
+                |item: StatefulSet| {
+                    let spec = item.spec.unwrap_or_default();
+                    let status = item.status.unwrap_or_default();
+                    replicas(
+                        item.metadata,
+                        spec.replicas,
+                        status.ready_replicas,
+                        status.available_replicas,
+                        spec.template.spec,
+                    )
+                },
+            )
             .await
         }
         JOBS => {
             table(
                 cluster,
+                kind,
                 options,
                 &[
                     NAME,
@@ -167,6 +178,7 @@ pub(super) async fn list(
         CRON_JOBS => {
             table(
                 cluster,
+                kind,
                 options,
                 &[
                     NAME,
@@ -183,63 +195,6 @@ pub(super) async fn list(
         }
         _ => Err(i18n::UNKNOWN_KIND),
     }
-}
-
-async fn table<K>(
-    cluster: &Cluster,
-    options: &ListOptions,
-    columns: &'static [(Text, FilterKind)],
-    row: impl Fn(K) -> ResourceRow,
-) -> Result<ResourceTable>
-where
-    K: Resource<DynamicType = (), Scope = kube::core::NamespaceResourceScope>
-        + Clone
-        + Debug
-        + DeserializeOwned,
-{
-    let mut rows = Vec::new();
-    let mut has_more = false;
-    let scopes = options.namespaces.len().max(1);
-    for i in 0..scopes {
-        let remaining = options.limit as usize - rows.len();
-        if remaining == 0 {
-            has_more = true;
-            break;
-        }
-        // Share the budget so a busy namespace cannot crowd out later selections.
-        let limit = remaining.div_ceil(scopes - i);
-        let api = match options.namespaces.get(i) {
-            Some(ns) if super::valid_label(ns) => Api::<K>::namespaced(cluster.client.clone(), ns),
-            Some(_) => return Err(i18n::API_ERROR),
-            None => Api::<K>::all(cluster.client.clone()),
-        };
-        let params = ListParams::default().limit(limit as u32);
-        let page = cluster
-            .requests
-            .track(format!("LIST {}", K::plural(&())), api.list(&params))
-            .await
-            .map_err(api_error)?;
-        has_more |=
-            page.items.len() > limit || page.metadata.continue_.is_some_and(|s| !s.is_empty());
-        rows.extend(
-            page.items
-                .into_iter()
-                .take(limit)
-                .map(|item| super::yaml::row(cluster, item, true, &row)),
-        );
-    }
-    fn key(row: &ResourceRow) -> (&str, &str) {
-        let [Cell::Value(name), Cell::Value(namespace), ..] = &row.cells[..] else {
-            unreachable!("workload rows start with name and namespace");
-        };
-        (namespace, name)
-    }
-    rows.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
-    Ok(ResourceTable {
-        columns,
-        rows,
-        has_more,
-    })
 }
 
 fn workload(

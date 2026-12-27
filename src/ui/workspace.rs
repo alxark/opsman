@@ -1,9 +1,14 @@
 use gpui::{
-    Context, Div, DragMoveEvent, Empty, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Role, div, prelude::*, px, relative, rgb,
+    Axis, Context, Div, DragMoveEvent, Empty, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, Role, div, prelude::*, px, relative, rgb,
 };
 
-use super::{Column, Opsman, Palette, Resize, Settings};
+use super::{
+    Column, Opsman, Palette, Resize, Settings,
+    filters::button,
+    scrollbar::{THICKNESS, scrollbar},
+    tabs::{Summary, Tab},
+};
 use crate::config::Layout;
 use crate::i18n::{self, Language, Text};
 
@@ -89,14 +94,65 @@ fn message(colors: &Palette, text: &'static str) -> Div {
         .child(text)
 }
 
-fn cell(width: Pixels, value: impl IntoElement) -> Div {
+pub(super) fn loading_footer<V: 'static>(
+    colors: &Palette,
+    lang: Language,
+    cx: &Context<V>,
+    load: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let owner = cx.weak_entity();
+    let label = lang.get(i18n::LOADING_MORE);
     div()
+        .id("loading-more")
+        .role(Role::Status)
+        .aria_label(label)
         .relative()
         .flex_none()
-        .w(width)
         .px_3()
         .py_2()
-        .child(value)
+        .text_color(colors.muted)
+        .child(label)
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    // A scrollable div builds offscreen children too. Only load after a visible paint.
+                    if bounds.intersects(&window.content_mask().bounds) {
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, load);
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+fn cell_tip(value: &gpui::SharedString, label: &str, rendered: &str) -> Option<super::TextTip> {
+    (rendered != label).then(|| super::TextTip(value.clone()))
+}
+
+fn cell(index: usize, width: Pixels, value: impl Into<gpui::SharedString>) -> Div {
+    let value = value.into();
+    let label = if value.contains(['\r', '\n']) {
+        value.replace(['\r', '\n'], " ").into()
+    } else {
+        value.clone()
+    };
+    let text = gpui::StyledText::new(label.clone());
+    let layout = text.layout().clone();
+    let text =
+        gpui::InteractiveText::new(("resource-cell", index), text).tooltip(move |_, _, cx| {
+            cell_tip(&value, &label, &layout.text()).map(|tip| cx.new(|_| tip).into())
+        });
+    div().relative().flex_none().w(width).px_3().py_2().child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_ellipsis_middle()
+            .child(text),
+    )
 }
 
 fn table_row(colors: &Palette) -> Div {
@@ -106,11 +162,7 @@ fn table_row(colors: &Palette) -> Div {
 fn state_counts(states: impl Iterator<Item = Text>) -> Vec<(Text, usize)> {
     let mut counts = Vec::new();
     for state in states {
-        if let Some((_, count)) = counts.iter_mut().find(|(label, _)| *label == state) {
-            *count += 1;
-        } else {
-            counts.push((state, 1));
-        }
+        crate::core::overview::add_state(&mut counts, state);
     }
     sort_counts(&mut counts);
     counts
@@ -118,10 +170,10 @@ fn state_counts(states: impl Iterator<Item = Text>) -> Vec<(Text, usize)> {
 
 pub(super) fn sort_counts(counts: &mut [(Text, usize)]) {
     counts.sort_by_key(|&(state, _)| match state {
-        i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED => 0,
-        i18n::SUCCEEDED => 1,
-        i18n::PARTIAL | i18n::PENDING => 2,
-        i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT => 3,
+        i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED | i18n::BOUND | i18n::DEFAULT_CLASS => 0,
+        i18n::SUCCEEDED | i18n::AVAILABLE => 1,
+        i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => 2,
+        i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => 3,
         i18n::SUSPENDED => 4,
         _ => 5,
     });
@@ -142,10 +194,12 @@ pub(super) fn stacked_bar(
     let mut labels = div().flex().flex_wrap().items_center().gap_1();
     for &(state, count) in counts {
         let color = match state {
-            i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED => rgb(0x24a574),
-            i18n::SUCCEEDED => colors.accent,
-            i18n::PARTIAL | i18n::PENDING => rgb(0xe4a11b),
-            i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT => colors.error,
+            i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED | i18n::BOUND | i18n::DEFAULT_CLASS => {
+                rgb(0x24a574)
+            }
+            i18n::SUCCEEDED | i18n::AVAILABLE => colors.accent,
+            i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => rgb(0xe4a11b),
+            i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => colors.error,
             _ => colors.muted,
         };
         bar = bar.child(
@@ -170,8 +224,8 @@ pub(super) fn stacked_bar(
     (bar, labels, total)
 }
 
-fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>) -> Div {
-    let (bar, labels, total) = stacked_bar(colors, lang, &state_counts(states));
+fn summary(colors: &Palette, lang: Language, counts: &[(Text, usize)], total_label: Text) -> Div {
+    let (bar, labels, total) = stacked_bar(colors, lang, counts);
     div()
         .flex()
         .flex_col()
@@ -186,12 +240,50 @@ fn summary(colors: &Palette, lang: Language, states: impl Iterator<Item = Text>)
         .child(
             labels
                 .child(div().flex_1())
-                .child(format!("{}: {total}", lang.get(i18n::TOTAL))),
+                .child(format!("{}: {total}", lang.get(total_label))),
         )
         .child(bar)
 }
 
 impl Opsman {
+    fn page_footer(&self, tab: &Tab, lang: Language, cx: &Context<Self>) -> gpui::AnyElement {
+        if let Some(error) = tab.page_error {
+            let expired = error == i18n::PAGE_EXPIRED;
+            let label = lang.get(if expired {
+                i18n::REFRESH
+            } else {
+                i18n::RETRY_PAGE
+            });
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .text_color(self.colors.error)
+                .child(lang.get(error))
+                .child(
+                    button("retry-page", &self.colors, label)
+                        .text_color(self.colors.accent)
+                        .px_2()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.load_table(!expired, cx))),
+                )
+                .into_any_element();
+        }
+        let key = (tab.index, tab.kind);
+        loading_footer(&self.colors, lang, cx, move |this, cx| {
+            if this
+                .tabs
+                .active()
+                .is_some_and(|tab| (tab.index, tab.kind) == key && tab.page_error.is_none())
+            {
+                this.load_table(true, cx);
+            }
+        })
+        .into_any_element()
+    }
+
     fn details_split(
         &self,
         split: Div,
@@ -275,9 +367,49 @@ impl Opsman {
         };
         let connection = &self.branches[selected.index].connection;
         let panel = panel.when(
-            selected.kind.namespaced && selected.table.is_some(),
-            |panel| panel.child(self.namespace_bar(selected, lang, cx)),
+            matches!(selected.summary, Summary::VisibleRows)
+                && matches!(&selected.table, Some(Ok(table)) if table.has_more()),
+            |panel| {
+                panel.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .bg(colors.panel)
+                        .text_color(colors.muted)
+                        .child(lang.get(i18n::PARTIAL_LIST)),
+                )
+            },
         );
+        let total_label = if selected.kind.id == "pods" {
+            i18n::TOTAL_PODS
+        } else {
+            i18n::TOTAL
+        };
+        let summary_status = |message: &str, color: gpui::Rgba| {
+            div()
+                .flex_none()
+                .px_2()
+                .pb_2()
+                .text_xs()
+                .bg(colors.panel)
+                .text_color(color)
+                .child(format!("{}: {message}", lang.get(total_label)))
+        };
+        let panel = match &selected.summary {
+            Summary::VisibleRows => panel,
+            Summary::Loading { .. } => {
+                panel.child(summary_status(lang.get(i18n::LOADING), colors.muted))
+            }
+            Summary::All(Err(error)) => panel.child(summary_status(lang.get(*error), colors.error)),
+            Summary::All(Ok(counts)) => {
+                if let [(i18n::TOTAL, total)] = counts.as_slice() {
+                    panel.child(summary_status(&total.to_string(), colors.text))
+                } else {
+                    panel.child(summary(colors, lang, counts, total_label))
+                }
+            }
+        };
         let panel = match &selected.table {
             None => panel.child(message(colors, lang.get(i18n::LOADING))),
             Some(Err(error)) => {
@@ -292,18 +424,23 @@ impl Opsman {
                     .enumerate()
                     .filter(|(_, row)| filters.matches(row))
                     .collect::<Vec<_>>();
-                let empty = visible.is_empty();
-                let panel = panel.when(selected.kind.namespaced, |panel| {
-                    panel.child(summary(
-                        colors,
-                        lang,
-                        visible.iter().filter_map(|(_, row)| row.state),
-                    ))
-                });
+                let more = table.has_more() && filters.error().is_none();
+                let empty = visible.is_empty() && !more;
+                let panel = panel.when(
+                    selected.kind.namespaced && matches!(selected.summary, Summary::VisibleRows),
+                    |panel| {
+                        panel.child(summary(
+                            colors,
+                            lang,
+                            &state_counts(visible.iter().filter_map(|(_, row)| row.state)),
+                            i18n::TOTAL,
+                        ))
+                    },
+                );
                 let details = selected
                     .row
                     .filter(|_| filters.error().is_none())
-                    .and_then(|index| self.details(table, index, cx));
+                    .and_then(|index| self.details(table, index, available, cx));
                 let side = side_width(available, layout, details.is_some(), selected.details_width);
                 let count = table.columns.len();
                 let mut widths = Vec::with_capacity(count);
@@ -324,7 +461,7 @@ impl Opsman {
                     );
                     widths.push(width);
                     let title = lang.get(label);
-                    let mut heading = cell(width, title);
+                    let mut heading = cell(index, width, title);
                     if count > 1 {
                         let divider = self
                             .divider(Resize::Column(column), width, cx)
@@ -378,12 +515,15 @@ impl Opsman {
                                         }
                                     }))
                             })
-                            .children(
-                                row.cells.iter().zip(&widths).map(|(value, &width)| {
-                                    cell(width, value.display(lang).to_owned())
-                                }),
-                            )
-                    }));
+                            .children(row.cells.iter().zip(&widths).enumerate().map(
+                                |(column, (value, &width))| {
+                                    cell(column, width, value.display(lang).to_owned())
+                                },
+                            ))
+                    }))
+                    .when(more, |rows| {
+                        rows.child(self.page_footer(selected, lang, cx))
+                    });
                 let list = div()
                     .id(("table", selected.index))
                     .track_scroll(&selected.table_scroll)
@@ -392,6 +532,7 @@ impl Opsman {
                     .min_w_0()
                     .min_h_0()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .child(
                         div()
                             .when(!empty, |inner| inner.h_full())
@@ -402,13 +543,57 @@ impl Opsman {
                             .children(self.filter_row(table, &widths, lang, cx))
                             .when(!empty, |inner| inner.child(rows)),
                     );
+                let columns_scroll = selected.table_scroll.clone();
+                let rows_scroll = selected.rows_scroll.clone();
+                let overflow = move || {
+                    let horizontal = columns_scroll.max_offset().x > px(0.);
+                    let vertical = (!empty && rows_scroll.max_offset().y > px(0.))
+                        .then(|| rows_scroll.bounds().size.height);
+                    (horizontal, vertical)
+                };
+                let (horizontal, vertical) = overflow();
+                let label = lang.get(selected.kind.label);
                 let list = div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .flex()
                     .flex_col()
                     .child(list)
+                    .when(horizontal, |body| {
+                        body.child(scrollbar(
+                            &selected.table_scroll,
+                            Axis::Horizontal,
+                            label,
+                            colors,
+                            |view| &mut view.grab_offset,
+                            cx,
+                        ))
+                    })
+                    .when_some(vertical, |body, height| {
+                        body.child(
+                            scrollbar(
+                                &selected.rows_scroll,
+                                Axis::Vertical,
+                                label,
+                                colors,
+                                |view| &mut view.grab_offset,
+                                cx,
+                            )
+                            .absolute()
+                            .block_mouse_except_scroll()
+                            .right_0()
+                            .bottom(if horizontal { THICKNESS } else { px(0.) })
+                            .h(height),
+                        )
+                    })
+                    .on_children_prepainted(move |_, window, _| {
+                        // Scroll handles receive their current bounds only during prepaint.
+                        if overflow() != (horizontal, vertical) {
+                            window.request_animation_frame();
+                        }
+                    })
                     .when(empty, |body| {
                         let error = filters.error();
                         let fallback = if table.rows.is_empty() {
@@ -443,6 +628,14 @@ impl Opsman {
         };
         body.child(panel)
     }
+}
+
+#[test]
+fn cell_tip_only_shows_the_original_value_when_the_display_label_is_shortened() {
+    let value = "api…worker\nproduction".into();
+    let label = "api…worker production";
+    assert!(cell_tip(&value, label, label).is_none());
+    assert_eq!(cell_tip(&value, label, "api…tion").unwrap().0, value);
 }
 
 #[test]

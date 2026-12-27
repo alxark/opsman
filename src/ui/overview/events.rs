@@ -1,54 +1,16 @@
-use std::collections::BTreeSet;
+use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px};
 
-use gpui::{ClipboardItem, Context, Div, FontWeight, Window, div, prelude::*, px};
-
-use super::{OverviewTab, Palette, Picker, Query, card};
+use super::{OverviewTab, Palette, Query, card};
 use crate::{
     core::{ResourceAction, overview::Event},
     i18n::{self, Language},
-    ui::filters::{NamespaceFilter, button, checkbox, namespace_filter},
+    ui::{
+        filters::{button, checkbox},
+        workspace::loading_footer,
+    },
 };
 
 pub(super) const PAGE: usize = 50;
-
-impl NamespaceFilter for OverviewTab {
-    fn picker(&mut self) -> Option<&mut Picker> {
-        self.picker.as_mut()
-    }
-
-    fn open_namespaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Ok(events)) = &self.events else {
-            return;
-        };
-        let mut names: BTreeSet<_> = self.selected_namespaces.iter().cloned().collect();
-        names.extend(events.iter().map(|event| event.namespace.clone()));
-        self.picker = Some(Picker::new(
-            &self.selected_namespaces,
-            Some(Ok(names.into_iter().collect())),
-            window,
-            cx,
-        ));
-        cx.notify();
-    }
-
-    fn set_namespaces(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if reset {
-            self.selected_namespaces.clear();
-        } else if let Some(picker) = self.picker.take() {
-            self.selected_namespaces = picker.selection();
-        }
-        self.limit = PAGE;
-        self.dismiss_picker(window, cx);
-    }
-
-    fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker = None;
-        if let Some(app) = self.owner.upgrade() {
-            window.focus(&app.read(cx).focus.clone(), cx);
-        }
-        cx.notify();
-    }
-}
 
 fn age(event: &Event, now: jiff::Timestamp) -> String {
     let Some(time) = event.last_seen else {
@@ -102,13 +64,6 @@ impl OverviewTab {
                     cx.notify();
                 })),
             )
-            .child(namespace_filter(
-                &self.selected_namespaces,
-                self.picker.as_ref(),
-                colors,
-                lang,
-                cx,
-            ))
             .child(
                 div()
                     .flex_1()
@@ -125,8 +80,6 @@ impl OverviewTab {
             .enumerate()
             .filter(|(_, event)| {
                 (!self.warnings_only || event.category == "Warning")
-                    && (self.selected_namespaces.is_empty()
-                        || self.selected_namespaces.contains(&event.namespace))
                     && (self.query.matches_text(&event.message)
                         || self.query.matches_text(&event.reason)
                         || self.query.matches_text(&event.object))
@@ -200,18 +153,21 @@ impl OverviewTab {
                     ),
             );
         }
-        panel = panel.child(div().id("event-table").overflow_x_scroll().child(table));
+        panel = panel.child(
+            div()
+                .id("event-table")
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(table),
+        );
         if rows.next().is_some() {
-            panel = panel.child(
-                button("more-events", colors, lang.get(i18n::SHOW_MORE))
-                    .py_1()
-                    .text_color(colors.accent)
-                    .child(lang.get(i18n::SHOW_MORE))
-                    .on_click(cx.listener(|tab, _, _, cx| {
-                        tab.limit += PAGE;
-                        cx.notify();
-                    })),
-            );
+            let limit = self.limit;
+            panel = panel.child(loading_footer(colors, lang, cx, move |tab, cx| {
+                if tab.limit == limit {
+                    tab.limit += PAGE;
+                    cx.notify();
+                }
+            }));
         }
         panel
     }

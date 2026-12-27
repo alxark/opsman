@@ -1,14 +1,24 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::{Namespace, Node};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use kube::{Api, ResourceExt, api::ListParams};
-
-use super::{Cluster, api_error, workloads};
-use crate::core::ListOptions;
-use crate::core::{
-    Cell, FilterKind, ResourceFolder, ResourceKind, ResourceRow, ResourceTable, Result, Session,
+use kube::{
+    Api, Resource, ResourceExt,
+    api::ListParams,
+    core::{ObjectList, Request},
 };
-use crate::i18n;
+
+use super::{Cluster, api_error, storage, workloads};
+use crate::core::{
+    Cell, FilterKind, ListOptions, ResourceFolder, ResourceKind, ResourceRow, ResourceTable,
+    Result, Session, SummaryRequest,
+};
+use crate::i18n::{self, Text};
+
+pub(super) const NAME: (Text, FilterKind) = (i18n::NAME, FilterKind::Regex);
+pub(super) const NAMESPACE: (Text, FilterKind) = (i18n::NAMESPACE, FilterKind::Regex);
+pub(super) const CREATED: (Text, FilterKind) = (i18n::CREATED, FilterKind::DateRange);
 
 pub(super) const NODES: ResourceKind = ResourceKind {
     id: "nodes",
@@ -31,6 +41,59 @@ pub(super) fn timestamp(time: Option<Time>) -> Cell {
         utc: jiff::tz::Offset::UTC.to_datetime(time.0).date(),
     })
     .unwrap_or_else(|| Cell::Value("—".to_owned()))
+}
+
+pub(super) async fn table<K>(
+    cluster: &Cluster,
+    kind: ResourceKind,
+    options: &ListOptions,
+    columns: &'static [(Text, FilterKind)],
+    row: impl Fn(K) -> ResourceRow,
+) -> Result<ResourceTable>
+where
+    K: Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+{
+    let namespace = options.namespace.as_deref().filter(|_| kind.namespaced);
+    if namespace.is_some_and(|ns| !super::valid_label(ns)) {
+        return Err(i18n::API_ERROR);
+    }
+    let mut params = ListParams::default().limit(options.limit);
+    params.continue_token = options.token.clone();
+    let list = Request::new(K::url_path(&(), namespace))
+        .list(&params)
+        .map_err(|_| i18n::API_ERROR)?;
+    let mut page: ObjectList<K> = cluster
+        .requests
+        .track(format!("LIST {}", kind.id), cluster.client.request(list))
+        .await
+        .map_err(|error| match error {
+            kube::Error::Api(status) if status.code == 410 => i18n::PAGE_EXPIRED,
+            other => api_error(other),
+        })?;
+    let token = page.metadata.continue_.filter(|t| !t.is_empty());
+    if token.is_some() && token == options.token {
+        return Err(i18n::API_ERROR);
+    }
+    let next = token.map(|token| ListOptions {
+        token: Some(token),
+        ..options.clone()
+    });
+    let count = page.items.len().min(options.limit as usize);
+    page.items[..count].sort_unstable_by(|a, b| {
+        let (a, b) = (a.meta(), b.meta());
+        (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name))
+    });
+    let mut items = page
+        .items
+        .into_iter()
+        .map(|item| super::yaml::row(cluster, item, kind.namespaced, &row));
+    Ok(ResourceTable {
+        columns,
+        rows: items.by_ref().take(count).collect(),
+        next,
+        // Some API servers ignore limit. Keep the extra rows instead of listing them again.
+        buffered: items.collect(),
+    })
 }
 
 fn node_row(node: Node) -> ResourceRow {
@@ -93,8 +156,26 @@ fn node_row(node: Node) -> ResourceRow {
 
 #[async_trait]
 impl Session for Cluster {
-    async fn overview(&self, updates: tokio::sync::mpsc::Sender<crate::core::overview::Update>) {
-        super::overview::load(self, updates).await;
+    fn summary(
+        self: Arc<Self>,
+        kind: ResourceKind,
+        namespace: Option<&str>,
+    ) -> Option<SummaryRequest> {
+        if kind != workloads::PODS && !storage::WITH_ATTRIBUTES.kinds.contains(&kind) {
+            return None;
+        }
+        let namespace = namespace.filter(|_| kind.namespaced).map(str::to_owned);
+        Some(Box::pin(async move {
+            super::overview::counts(&self, kind, namespace.as_deref()).await
+        }))
+    }
+
+    async fn overview(
+        &self,
+        namespace: Option<&str>,
+        updates: tokio::sync::mpsc::Sender<crate::core::overview::Update>,
+    ) {
+        super::overview::load(self, namespace, updates).await;
     }
 
     fn resources(&self) -> &'static [ResourceKind] {
@@ -102,7 +183,11 @@ impl Session for Cluster {
     }
 
     fn folders(&self) -> &'static [ResourceFolder] {
-        &[workloads::WORKLOADS]
+        if self.volume_attributes_classes {
+            &[workloads::WORKLOADS, storage::WITH_ATTRIBUTES]
+        } else {
+            &[workloads::WORKLOADS, storage::STORAGE]
+        }
     }
 
     async fn namespaces(&self) -> Result<Vec<String>> {
@@ -133,7 +218,8 @@ impl Session for Cluster {
                     .items;
                 nodes.sort_unstable_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
                 Ok(ResourceTable {
-                    has_more: false,
+                    next: None,
+                    buffered: Default::default(),
                     columns: &[
                         (i18n::NAME, FilterKind::Regex),
                         (i18n::IP, FilterKind::Ip),
@@ -150,7 +236,8 @@ impl Session for Cluster {
                 })
             }
             NAMESPACES => Ok(ResourceTable {
-                has_more: false,
+                next: None,
+                buffered: Default::default(),
                 columns: &[(i18n::NAME, FilterKind::None)],
                 rows: self
                     .namespaces()
@@ -164,6 +251,9 @@ impl Session for Cluster {
                     })
                     .collect(),
             }),
+            _ if storage::WITH_ATTRIBUTES.kinds.contains(&kind) => {
+                storage::list(self, kind, options).await
+            }
             _ => workloads::list(self, kind, options).await,
         }
     }

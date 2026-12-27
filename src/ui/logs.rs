@@ -1,5 +1,3 @@
-mod horizontal;
-
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -24,25 +22,6 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const BATCH: usize = 256;
 const LOG_FONT: &str = "Menlo";
 const LOG_SIZE: f32 = 0.75;
-
-struct MetricTip(Text);
-
-impl Render for MetricTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = cx.global::<Settings>();
-        let colors = Palette::new(settings.theme);
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.panel)
-            .text_color(colors.text)
-            .text_xs()
-            .child(settings.language.get(self.0))
-    }
-}
 
 struct Worker(JoinHandle<Result<()>>);
 
@@ -132,6 +111,29 @@ struct Buffer {
 }
 
 impl Buffer {
+    fn content_width(&mut self, window: &Window) -> Pixels {
+        let mut style = window.text_style();
+        style.font_family = LOG_FONT.into();
+        let size = gpui::rems(LOG_SIZE).to_pixels(window.rem_size());
+        let fonts = window.text_system();
+        let advance = fonts.layout_width(fonts.resolve_font(&style.font()), size, '0');
+        let mut widest = px(0.);
+        for (index, width) in &mut self.visible {
+            let width = width.get_or_insert_with(|| {
+                let text = &self.lines[*index - self.first];
+                if text.is_ascii() && !text.contains('\t') {
+                    advance * text.len() as f32
+                } else {
+                    fonts
+                        .shape_line(text.clone(), size, &[style.to_run(text.len())], None)
+                        .width
+                }
+            });
+            widest = widest.max(*width);
+        }
+        widest.ceil()
+    }
+
     fn filter(&mut self, text: &str) {
         self.query = Query::parse(FilterKind::Regex, text);
         self.visible.clear();
@@ -314,7 +316,7 @@ impl Render for LogView {
             div()
                 .id(lang.get(label))
                 .aria_label(format!("{}: {value}", lang.get(label)))
-                .tooltip(move |_, cx| cx.new(|_| MetricTip(label)).into())
+                .tooltip(move |_, cx| cx.new(|_| super::TextTip(lang.get(label).into())).into())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -471,7 +473,19 @@ impl Render for LogView {
                         .when(!wrap, |list| list.w(content_width).min_w_full()),
                     ),
             )
-            .when(!wrap, |panel| panel.child(self.scrollbar(&colors, cx)))
+            .when(!wrap, |panel| {
+                panel.child(
+                    super::scrollbar::scrollbar(
+                        &self.horizontal,
+                        gpui::Axis::Horizontal,
+                        lang.get(i18n::LOG_SCROLL),
+                        &colors,
+                        |view| &mut view.grab,
+                        cx,
+                    )
+                    .mx_2(),
+                )
+            })
             .when_some(message, |panel, (message, color)| {
                 panel.child(
                     div()

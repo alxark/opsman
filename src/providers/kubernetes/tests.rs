@@ -64,6 +64,11 @@ fn traffic_counts_only_http_body_bytes_in_both_directions() {
 
 #[test]
 fn overview_follows_pages_and_keeps_independent_results_on_partial_access() {
+    check_overview(None);
+    check_overview(Some("dev"));
+}
+
+fn check_overview(namespace: Option<&'static str>) {
     use crate::core::overview::Update;
 
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -85,7 +90,16 @@ fn overview_follows_pages_and_keeps_independent_results_on_partial_access() {
                 .split('?')
                 .next()
                 .unwrap();
-            let (status, body) = match path.strip_prefix("/proxy/hidden").unwrap_or(path) {
+            let path = path.strip_prefix("/proxy/hidden").unwrap_or(path);
+            let scoped = !matches!(
+                path,
+                "/api/v1/namespaces" | "/api/v1/nodes" | "/apis/metrics.k8s.io/v1beta1/nodes"
+            );
+            assert_eq!(
+                path.contains("/namespaces/dev/"),
+                scoped && namespace.is_some()
+            );
+            let (status, body) = match path.replace("/namespaces/dev/", "/").as_str() {
                 "/api/v1/namespaces" => ("200 OK", r#"{"items":[{"metadata":{"name":"dev"}}]}"#),
                 "/api/v1/nodes" => (
                     "200 OK",
@@ -135,7 +149,7 @@ fn overview_follows_pages_and_keeps_independent_results_on_partial_access() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
         let (send, mut receive) = tokio::sync::mpsc::channel(16);
-        cluster.overview(send).await;
+        cluster.overview(namespace, send).await;
         let mut updates = 0;
         while let Some(update) = receive.recv().await {
             updates += 1;
@@ -478,6 +492,7 @@ users:
         ]}"#;
         for (path, status, body) in [
             ("/version", "403 Forbidden", denied),
+            ("/apis/storage.k8s.io/v1", "403 Forbidden", denied),
             ("/api/v1/nodes", "403 Forbidden", denied),
             ("/api/v1/namespaces", "200 OK", items),
             ("/api/v1/nodes", "200 OK", nodes),
@@ -492,6 +507,7 @@ users:
                     active[0].operation,
                     match path {
                         "/version" => "GET version",
+                        "/apis/storage.k8s.io/v1" => "GET storage.k8s.io/v1",
                         "/api/v1/nodes" => "LIST nodes",
                         _ => "LIST namespaces",
                     }
@@ -520,6 +536,7 @@ users:
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let session = provider.connect(tracker.for_connection(provider.id(), "reader")).await.unwrap();
+        assert!(session.folders()[1].kinds == storage::STORAGE.kinds);
         assert!(tracker.subscribe().borrow().is_empty());
         assert_eq!(provider.0.current_context.as_deref(), Some("admin"));
         let kinds = session.resources();
@@ -602,7 +619,7 @@ users:
 }
 
 #[test]
-fn selected_namespaces_share_one_budget_even_if_the_server_ignores_limit() {
+fn switching_namespaces_starts_a_fresh_list_even_if_the_server_ignores_limit() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("http://{}", server.local_addr().unwrap())
         .parse()
@@ -641,19 +658,367 @@ fn selected_namespaces_share_one_budget_even_if_the_server_ignores_limit() {
             tracker.for_connection("kubernetes", "test"),
         )
         .unwrap();
-        let options = ListOptions {
-            namespaces: vec!["alpha".into(), "beta".into()],
-            limit: 2,
-        };
         let pods = cluster.folders()[0].kinds[0];
-        let table = cluster.list(pods, &options).await.unwrap();
-        assert!(tracker.subscribe().borrow().is_empty());
-        assert!(table.has_more);
-        assert_eq!(table.rows.len(), 2);
-        assert_eq!(table.rows[0].cells[1].display(En), "alpha");
-        assert_eq!(table.rows[1].cells[1].display(En), "beta");
+        for ns in ["alpha", "beta"] {
+            let options = ListOptions {
+                namespace: Some(ns.into()),
+                limit: 1,
+                ..Default::default()
+            };
+            let mut table = cluster.list(pods, &options).await.unwrap();
+            assert!(tracker.subscribe().borrow().is_empty());
+            assert!(table.has_more());
+            assert_eq!(table.rows.len(), 1);
+            assert_eq!(table.rows[0].cells[1].display(En), ns);
+            table.reveal_buffered(options.limit);
+            assert!(!table.has_more());
+            assert_eq!(table.rows.len(), 2);
+            assert_eq!(table.rows[1].cells[0].display(En), "two");
+            assert_eq!(table.rows[1].cells[1].display(En), ns);
+        }
     });
     mock.join().unwrap();
+}
+
+#[test]
+fn pod_summary_follows_its_own_pages_and_respects_namespace_selection() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = thread::spawn(move || {
+        let first = r#"{"metadata":{"continue":"stats"},"columnDefinitions":[{"name":"Ready"},{"name":"Status"}],
+            "rows":[{"cells":["1/1","Running"]},{"cells":["0/1","CrashLoopBackOff"]}]}"#;
+        let last = r#"{"columnDefinitions":[{"name":"Ready"},{"name":"Status"}],
+            "rows":[{"cells":["2/2","Running"]}]}"#;
+        let full = r#"{"metadata":{"continue":"rows"},"items":[{"metadata":{"name":"api","namespace":"alpha"}}]}"#;
+        for (path, token, body) in [
+            ("/api/v1/pods", None, full),
+            ("/api/v1/pods", None, first),
+            ("/api/v1/pods", Some("stats"), last),
+            ("/api/v1/pods", Some("rows"), r#"{"items":[]}"#),
+            ("/api/v1/namespaces/alpha/pods", None, last),
+            ("/api/v1/namespaces/beta/pods", None, last),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let line = lines.next().unwrap();
+            assert!(line.starts_with(&format!("GET {path}?")));
+            assert_eq!(line.contains("continue="), token.is_some());
+            if let Some(token) = token {
+                assert!(line.contains(&format!("continue={token}")));
+            }
+            let summary = body.contains("columnDefinitions");
+            assert!(line.contains(if summary { "limit=500" } else { "limit=100" }));
+            assert_eq!(line.contains("includeObject=None"), summary);
+            assert_eq!(
+                lines
+                    .take_while(|line| !line.is_empty())
+                    .any(|line| line.contains("as=Table")),
+                summary
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let tracker = RequestTracker::default();
+        let cluster = Arc::new(
+            Cluster::new(
+                Config::new(uri),
+                tracker.for_connection("kubernetes", "test"),
+            )
+            .unwrap(),
+        );
+        let kinds = cluster.folders()[0].kinds;
+        let pods = kinds[0];
+        assert!(cluster.clone().summary(kinds[1], None).is_none());
+        let table = cluster.list(pods, &ListOptions::default()).await.unwrap();
+        let counts = cluster.clone().summary(pods, None).unwrap().await.unwrap();
+        assert_eq!(counts, [(i18n::HEALTHY, 2), (i18n::NOT_READY_COUNT, 1)]);
+        assert_eq!(table.rows.len(), 1);
+        assert!(
+            !cluster
+                .list(pods, table.next.as_ref().unwrap())
+                .await
+                .unwrap()
+                .has_more()
+        );
+        for ns in ["alpha", "beta"] {
+            let counts = cluster
+                .clone()
+                .summary(pods, Some(ns))
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(counts, [(i18n::HEALTHY, 1)]);
+        }
+        assert_eq!(
+            cluster.summary(pods, Some("../pods")).unwrap().await,
+            Err(i18n::API_ERROR)
+        );
+        assert_eq!(traffic(&tracker).completed, 6);
+    });
+    mock.join().unwrap();
+}
+
+#[test]
+fn workload_pages_stay_in_the_selected_namespace_and_preserve_rows_on_error() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = thread::spawn(move || {
+        for (ns, limit, token, status, body) in [
+            (
+                "alpha",
+                2,
+                None,
+                "200 OK",
+                r#"{"metadata":{"continue":"a1"},"items":[{"metadata":{"namespace":"alpha","name":"one"}},{"metadata":{"namespace":"alpha","name":"two"}}]}"#,
+            ),
+            (
+                "alpha",
+                2,
+                Some("a1"),
+                "403 Forbidden",
+                r#"{"status":"Failure","code":403,"message":"denied","reason":"Forbidden"}"#,
+            ),
+            (
+                "alpha",
+                2,
+                Some("a1"),
+                "200 OK",
+                r#"{"metadata":{"continue":"a2"},"items":[{"metadata":{"namespace":"alpha","name":"three"}}]}"#,
+            ),
+            (
+                "alpha",
+                2,
+                Some("a2"),
+                "200 OK",
+                r#"{"metadata":{"continue":"a2"},"items":[]}"#,
+            ),
+            (
+                "alpha",
+                2,
+                Some("a2"),
+                "410 Gone",
+                r#"{"status":"Failure","code":410,"message":"expired","reason":"Expired"}"#,
+            ),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let request = lines.next().unwrap();
+            assert!(request.starts_with(&format!("GET /api/v1/namespaces/{ns}/pods?")));
+            assert!(request.contains(&format!("limit={limit}")));
+            assert_eq!(request.contains("continue="), token.is_some());
+            if let Some(token) = token {
+                assert!(request.contains(&format!("continue={token}")));
+            }
+            assert!(lines.any(|line| line.is_empty()));
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let tracker = RequestTracker::default();
+        let cluster = Cluster::new(
+            Config::new(uri),
+            tracker.for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        let options = ListOptions {
+            namespace: Some("alpha".into()),
+            limit: 2,
+            ..Default::default()
+        };
+        let pods = cluster.folders()[0].kinds[0];
+        let mut table = cluster.list(pods, &options).await.unwrap();
+        let next = table.next.as_ref().unwrap();
+        assert_eq!(cluster.list(pods, next).await.err(), Some(i18n::FORBIDDEN));
+        table.append(cluster.list(pods, next).await.unwrap());
+        assert_eq!(
+            table
+                .rows
+                .iter()
+                .map(|row| row.cells[0].display(En))
+                .collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        let next = table.next.as_ref().unwrap();
+        assert_eq!(cluster.list(pods, next).await.err(), Some(i18n::API_ERROR));
+        assert_eq!(
+            cluster.list(pods, next).await.err(),
+            Some(i18n::PAGE_EXPIRED)
+        );
+        assert_eq!(traffic(&tracker).completed, 5);
+    });
+    mock.join().unwrap();
+}
+
+#[test]
+fn storage_discovery_scope_pagination_summaries_and_yaml() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = thread::spawn(move || {
+        let discovery = r#"{"groupVersion":"storage.k8s.io/v1","resources":[
+            {"name":"volumeattributesclasses","kind":"VolumeAttributesClass","namespaced":false,"singularName":"volumeattributesclass","verbs":["list"]}]}"#;
+        let pvc = r#"{"metadata":{"continue":"page2"},"items":[{
+            "metadata":{"name":"data","namespace":"dev"},
+            "spec":{"resources":{"requests":{"storage":"20Gi"}},"accessModes":["ReadWriteOncePod"],
+                "storageClassName":"fast","volumeName":"disk","volumeAttributesClassName":"gold"},
+            "status":{"phase":"Bound","capacity":{"storage":"10Gi"},"currentVolumeAttributesClassName":"silver",
+                "allocatedResourceStatuses":{"storage":"ControllerResizeInProgress"}}}]}"#;
+        let pv = r#"{"items":[{"metadata":{"name":"disk"},
+            "spec":{"capacity":{"storage":"10Gi"},"persistentVolumeReclaimPolicy":"Retain",
+                "claimRef":{"namespace":"dev","name":"data"},"csi":{"driver":"test.csi","volumeHandle":"disk-123"}},
+            "status":{"phase":"Released"}}]}"#;
+        let classes = r#"{"items":[{"metadata":{"name":"fast","annotations":{
+            "storageclass.beta.kubernetes.io/is-default-class":"true"}},"provisioner":"test.csi",
+            "allowVolumeExpansion":true,"parameters":{"type":"ssd"}},
+            {"metadata":{"name":"slow"},"provisioner":"test.csi"}]}"#;
+        let attributes = r#"{"items":[{"metadata":{"name":"gold"},"driverName":"test.csi","parameters":{"iops":"3000"}}]}"#;
+        let claims = "/api/v1/namespaces/dev/persistentvolumeclaims";
+        let volumes = "/api/v1/persistentvolumes";
+        let sc = "/apis/storage.k8s.io/v1/storageclasses";
+        let vac = "/apis/storage.k8s.io/v1/volumeattributesclasses";
+        for (path, query, body) in [
+            ("/apis/storage.k8s.io/v1", "", discovery),
+            (claims, "limit=100", pvc),
+            (
+                claims,
+                "limit=500",
+                r#"{"metadata":{"continue":"summary2"},"columnDefinitions":[{"name":"Name"},{"name":"Status"}],"rows":[{"cells":["data","Bound"]}]}"#,
+            ),
+            (
+                claims,
+                "continue=summary2",
+                r#"{"columnDefinitions":[{"name":"Status"}],"rows":[{"cells":["Pending"]},{"cells":["Lost"]}]}"#,
+            ),
+            (
+                claims,
+                "continue=page2",
+                r#"{"items":[{"metadata":{"name":"new","namespace":"dev"},"spec":{"storageClassName":""},"status":{"phase":"Pending"}}]}"#,
+            ),
+            (
+                "/api/v1/namespaces/dev/persistentvolumeclaims/data",
+                "",
+                r#"{"spec":{"futureField":"preserved"}}"#,
+            ),
+            (volumes, "limit=100", pv),
+            (volumes, "limit=500", pv),
+            (
+                "/api/v1/persistentvolumes/disk",
+                "",
+                r#"{"metadata":{"name":"disk"}}"#,
+            ),
+            (sc, "limit=100", classes),
+            (sc, "limit=500", classes),
+            (vac, "limit=100", attributes),
+            (vac, "limit=500", attributes),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let line = lines.next().unwrap();
+            let uri: http::Uri = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(line.starts_with("GET "));
+            assert_eq!(uri.path(), path);
+            assert!(line.contains(query), "{line}");
+            if path == claims || path == volumes {
+                assert_eq!(
+                    line.contains("includeObject=None"),
+                    line.contains("limit=500")
+                );
+            }
+            assert!(lines.any(|line| line.is_empty()));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let tracker = RequestTracker::default();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut cluster = Cluster::new(
+            Config::new(uri),
+            tracker.for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        cluster.volume_attributes_classes = storage::has_attributes_classes(&cluster).await;
+        let cluster = Arc::new(cluster);
+        let storage = &cluster.folders()[1];
+        assert!(storage.kinds == storage::WITH_ATTRIBUTES.kinds);
+        let options = ListOptions {
+            namespace: Some("dev".into()),
+            ..Default::default()
+        };
+        for &kind in storage.kinds {
+            let table = cluster.list(kind, &options).await.unwrap();
+            let row = &table.rows[0];
+            assert_eq!(row.cells.len(), table.columns.len());
+            let [ResourceAction::Yaml { title, source }] = &row.actions[..] else {
+                panic!("missing YAML")
+            };
+            let counts = cluster
+                .clone()
+                .summary(kind, Some("dev"))
+                .unwrap()
+                .await
+                .unwrap();
+            let cells = row.cells.iter().map(|c| c.display(En)).collect::<Vec<_>>();
+            let detail = |label| {
+                row.details
+                    .iter()
+                    .find(|(k, _)| *k == label)
+                    .unwrap()
+                    .1
+                    .display(En)
+            };
+            match kind {
+                storage::PVC => {
+                    assert_eq!(
+                        cells,
+                        [
+                            "data", "dev", "Bound", "20Gi", "10Gi", "fast", "RWOP", "disk", "—"
+                        ]
+                    );
+                    assert_eq!(detail(i18n::RESIZE_STATUS), "ControllerResizeInProgress");
+                    assert_eq!(detail(i18n::CURRENT_ATTRIBUTES), "silver");
+                    assert_eq!(
+                        counts,
+                        [(i18n::BOUND, 1), (i18n::PENDING, 1), (i18n::LOST, 1)]
+                    );
+                    let next = cluster
+                        .list(kind, table.next.as_ref().unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(next.rows[0].cells[5].display(En), "\"\"");
+                    assert_eq!(title, "PersistentVolumeClaim/dev/data");
+                    assert!(source.load().await.unwrap().contains("preserved"));
+                }
+                storage::PV => {
+                    assert_eq!(counts, [(i18n::RELEASED, 1)]);
+                    assert_eq!(cells[6], "dev/data");
+                    assert_eq!(detail(i18n::VOLUME_HANDLE), "disk-123");
+                    assert_eq!(title, "PersistentVolume/disk");
+                    assert!(source.load().await.unwrap().contains("disk"));
+                }
+                storage::CLASSES => {
+                    assert_eq!(
+                        cells,
+                        ["fast", "test.csi", "Yes", "Delete", "Immediate", "Yes", "—"]
+                    );
+                    assert_eq!(counts, [(i18n::DEFAULT_CLASS, 1), (i18n::OTHER_CLASSES, 1)]);
+                    assert_eq!(detail(i18n::PARAMETERS), "type=ssd");
+                }
+                storage::ATTRIBUTES => {
+                    assert_eq!(cells, ["gold", "test.csi", "iops=3000", "—"]);
+                    assert_eq!(counts, [(i18n::TOTAL, 1)]);
+                    assert_eq!(title, "VolumeAttributesClass/gold");
+                }
+                _ => panic!("unexpected storage resource"),
+            }
+        }
+    });
+    mock.join().unwrap();
+    assert_eq!(traffic(&tracker).completed, 13);
 }
 
 #[test]
@@ -710,9 +1075,10 @@ fn workloads_list_all_namespaces_with_filterable_columns_and_details() {
             RequestTracker::default().for_connection("kubernetes", "test"),
         )
         .unwrap();
-        let [folder] = cluster.folders() else {
-            panic!("expected Workloads")
+        let [folder, storage] = cluster.folders() else {
+            panic!("expected Workloads and Storage")
         };
+        assert_eq!(En.get(storage.label), "Storage");
         assert_eq!(En.get(folder.label), "Workloads");
         assert_eq!(
             folder
@@ -732,7 +1098,7 @@ fn workloads_list_all_namespaces_with_filterable_columns_and_details() {
         for &kind in folder.kinds {
             assert!(kind.namespaced);
             let table = cluster.list(kind, &ListOptions::default()).await.unwrap();
-            assert_eq!(table.has_more, kind.id == "pods");
+            assert_eq!(table.has_more(), kind.id == "pods");
             for row in &table.rows {
                 assert_eq!(row.cells.len(), table.columns.len());
                 assert!(!row.details.is_empty());
