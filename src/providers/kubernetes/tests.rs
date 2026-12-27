@@ -149,12 +149,13 @@ fn check_overview(namespace: Option<&'static str>) {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
         let (send, mut receive) = tokio::sync::mpsc::channel(16);
-        cluster.overview(namespace, send).await;
+        cluster.overview(crate::core::overview::Overview::Cluster, namespace, send).await;
         let mut updates = 0;
         while let Some(update) = receive.recv().await {
             updates += 1;
             match update {
                 Update::Cluster { endpoint, .. } => assert_eq!(endpoint, address),
+                Update::Claims(..) | Update::Volumes(..) | Update::Classes(..) => panic!("unexpected storage update"),
                 Update::Namespaces(n) => assert_eq!(n, Ok(1)),
                 Update::Nodes(nodes) => {
                     let nodes = nodes.unwrap();
@@ -565,7 +566,7 @@ users:
             FilterKind::Multi(&[i18n::READY, i18n::NOT_READY, i18n::UNKNOWN]),
             FilterKind::DateRange,
         ]);
-        assert!(matches!(table.rows[0].cells[3], Cell::DateTime {utc, ..} if utc == jiff::civil::date(2026, 2, 28)));
+        assert!(matches!(table.rows[0].cells[3], Cell::DateTime {utc, ..} if utc.date() == jiff::civil::date(2026, 2, 28)));
         assert_eq!(
             table
                 .columns
@@ -852,6 +853,126 @@ fn workload_pages_stay_in_the_selected_namespace_and_preserve_rows_on_error() {
         assert_eq!(traffic(&tracker).completed, 5);
     });
     mock.join().unwrap();
+}
+
+#[test]
+fn storage_overview_scopes_claims_and_events_and_keeps_cluster_results_independent() {
+    use crate::core::overview::{Overview, Update};
+    for namespace in [None, Some("dev")] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config::new(
+            format!("http://{}", server.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        let tracker = RequestTracker::default();
+        let mock = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(|line| line.unwrap());
+                let line = lines.next().unwrap();
+                assert!(lines.any(|line| line.is_empty()));
+                assert!(line.starts_with("GET ") && line.contains("limit=500"));
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split('?')
+                    .next()
+                    .unwrap();
+                let scoped = path.ends_with("/persistentvolumeclaims") || path.ends_with("/events");
+                assert_eq!(
+                    path.contains("/namespaces/dev/"),
+                    scoped && namespace.is_some()
+                );
+                let mut status = "200 OK";
+                let body = match path.replace("/namespaces/dev/", "/").as_str() {
+                    "/api/v1/persistentvolumeclaims" if line.contains("continue=next") => {
+                        r#"{"items":[
+                        {"metadata":{"namespace":"dev","creationTimestamp":"2020-01-01T00:00:00Z"},
+                         "spec":{"storageClassName":"","resources":{"requests":{"storage":"1G"}}},
+                         "status":{"phase":"Pending"}}]}"#
+                    }
+                    "/api/v1/persistentvolumeclaims" => {
+                        r#"{"metadata":{"continue":"next"},"items":[
+                        {"metadata":{"namespace":"dev"},"spec":{"storageClassName":"fast","resources":{"requests":{"storage":"3Gi"}}},
+                         "status":{"phase":"Bound","capacity":{"storage":"2Gi"}}}]}"#
+                    }
+                    "/api/v1/persistentvolumes" => {
+                        r#"{"items":[
+                        {"metadata":{"name":"big"},"spec":{"capacity":{"storage":"1Ti"},"persistentVolumeReclaimPolicy":"Retain"},"status":{"phase":"Released"}},
+                        {"metadata":{"name":"small"},"spec":{"capacity":{"storage":"100Mi"}},"status":{"phase":"Available"}},
+                        {"metadata":{"name":"bound"},"spec":{"capacity":{"storage":"2Gi"}},"status":{"phase":"Bound"}},
+                        {"metadata":{"name":"gone","deletionTimestamp":"2020-01-01T00:00:00Z"},"spec":{"capacity":{"storage":"1Gi"}},"status":{"phase":"Available"}}]}"#
+                    }
+                    "/apis/storage.k8s.io/v1/storageclasses" if namespace.is_some() => {
+                        status = "403 Forbidden";
+                        r#"{"status":"Failure","code":403,"message":"private","reason":"Forbidden"}"#
+                    }
+                    "/apis/storage.k8s.io/v1/storageclasses" => {
+                        r#"{"items":[{"metadata":{"name":"fast","annotations":{
+                        "storageclass.kubernetes.io/is-default-class":"true"}},"provisioner":"example.csi"}]}"#
+                    }
+                    "/api/v1/events" => {
+                        r#"{"items":[
+                        {"involvedObject":{"kind":"Pod","name":"ignored"},"reason":"Started"},
+                        {"involvedObject":{"kind":"Pod","name":"db"},"reason":"FailedMount","lastTimestamp":"2026-01-01T10:01:00Z"},
+                        {"involvedObject":{"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":"dev","name":"data"},"lastTimestamp":"2026-01-01T10:00:00Z"}]}"#
+                    }
+                    _ => panic!("unexpected storage request {line}"),
+                };
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let cluster =
+                Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+            assert!(cluster.folders()[1].overview == Some(Overview::Storage));
+            let (send, mut receive) = tokio::sync::mpsc::channel(16);
+            cluster.overview(Overview::Storage, namespace, send).await;
+            let mut updates = 0;
+            while let Some(update) = receive.recv().await {
+                updates += 1;
+                match update {
+                    Update::Claims(storage::PVC, Ok(data)) => {
+                        assert_eq!(data.counts, [(i18n::BOUND, 1), (i18n::PENDING, 1)]);
+                        assert_eq!(data.pending_over_10m, 1);
+                        assert_eq!(data.totals.requested, Some(3. * 1024_f64.powi(3) + 1e9));
+                        assert_eq!(data.namespaces["dev"].count, 2);
+                        assert_eq!(data.classes["fast"].allocated, Some(2. * 1024_f64.powi(3)));
+                        assert_eq!(data.classes["\"\""].allocated, Some(0.));
+                    }
+                    Update::Volumes(storage::PV, Ok(data)) => {
+                        assert_eq!(data.retained, 1);
+                        assert_eq!(data.available, Some(100. * 1024_f64.powi(2)));
+                        assert!(data.counts.contains(&(i18n::TERMINATING, 1)));
+                        assert_eq!(data.largest[0], ("big".into(), 1024_f64.powi(4)));
+                    }
+                    Update::Classes(storage::CLASSES, result) => {
+                        if namespace.is_some() {
+                            assert!(matches!(result, Err(i18n::FORBIDDEN)));
+                        } else {
+                            let classes = result.unwrap();
+                            assert!(classes["fast"].default);
+                            assert_eq!(classes["fast"].provisioner, "example.csi");
+                        }
+                    }
+                    Update::Events(Ok(events)) => {
+                        assert_eq!(events.len(), 2);
+                        assert_eq!(events[0].reason, "FailedMount");
+                        assert!(matches!(
+                            events[1].action,
+                            Some(ResourceAction::Yaml { .. })
+                        ));
+                    }
+                    _ => panic!("unexpected storage result"),
+                }
+            }
+            assert_eq!(updates, 4);
+            assert_eq!(traffic(&tracker).completed, 5);
+        });
+        mock.join().unwrap();
+    }
 }
 
 #[test]

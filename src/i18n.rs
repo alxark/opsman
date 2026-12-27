@@ -73,6 +73,7 @@ pub const HELP_BODY: Text = Text(
      Выберите ноду, чтобы открыть сведения. В меню «Вид → Компоновка» выберите вертикальную компоновку для панели справа или горизонтальную для панели снизу.\n\n\
      Выберите неймспейс рядом с именем кластера в заголовке вкладки или вернитесь к «Все неймспейсы». Выбор действует на обзор, события, Workloads и запросы томов (PVC). Тома и классы видны для всего кластера. Открытые логи и YAML остаются привязаны к исходному объекту.\n\n\
      Таблицы Workloads и хранилища загружаются по 100 объектов. Прокрутите список вниз, чтобы загрузить следующие. Сводки Pods и хранилища учитывают всю выборку независимо от фильтров столбцов. Нажмите на строку, чтобы увидеть подробности.\n\n\
+     В разделе «Хранилище → Обзор» показана ёмкость, а не занятое место. Нажмите на статус, имя класса или неймспейс, чтобы открыть таблицу с соответствующим фильтром вместо текущих фильтров.\n\n\
      В сведениях о хранилище выберите «События» или тип связанного ресурса. Ссылки ↗ открывают объект в отдельной вкладке без смены неймспейса. Связи классов хранения и драйверов показываются по всему кластеру.\n\n\
      Нажмите «YAML ↗» в сведениях о ресурсе, чтобы открыть его актуальное определение только для чтения. Выделите текст и нажмите ⌘C, чтобы скопировать его.\n\n\
      В карточке пода нажмите «Логи». Можно выбрать все контейнеры или отметить нужные. Вкладка показывает последние 100 строк каждого контейнера и новые сообщения. В общем потоке строки подписаны именем контейнера.\n\n\
@@ -84,6 +85,7 @@ pub const HELP_BODY: Text = Text(
      Select a node to open its details. Under View → Layout, choose Vertical for a pane on the right or Horizontal for a pane below.\n\n\
      Choose a namespace next to the cluster name in the tab header, or switch back to All namespaces. This scopes the overview, events, workloads and persistent volume claims. Volumes and classes are cluster-wide. Open logs and YAML stay linked to their original objects.\n\n\
      Workloads and Storage load up to 100 items at a time. Scroll down to load the next page. Pods and Storage summaries cover all matching resources regardless of column filters. Select a row for details.\n\n\
+     Storage → Overview shows capacity, not disk usage. Select a status, class name or namespace to open the table with the corresponding filter in place of its current filters.\n\n\
      In Storage details, choose Events or a related resource type. Links ↗ open a separate object tab without changing the namespace. Storage class and driver relationships span the cluster.\n\n\
      Choose YAML ↗ in resource details to view the current definition in a read-only tab. Select text and press ⌘C to copy it.\n\n\
      Choose Logs in pod details, then select specific containers or all containers. The tab follows each stream from its last 100 lines. Merged lines are prefixed with the container name.\n\n\
@@ -223,6 +225,26 @@ pub const UPDATED: Text = Text("Обновлено", "Updated");
 pub const NAMESPACES: Text = Text("Неймспейсы", "Namespaces");
 pub const WORKLOADS: Text = Text("Workloads", "Workloads");
 pub const STORAGE: Text = Text("Хранилище", "Storage");
+pub const STORAGE_OVERVIEW: Text = Text("Обзор хранилища", "Storage Overview");
+pub const BOUND_CAPACITY: Text = Text("Ёмкость привязанных PVC", "Bound PVC capacity");
+pub const AVAILABLE_CAPACITY: Text = Text("Ёмкость доступных PV", "Available PV capacity");
+pub const LARGEST_VOLUMES: Text = Text("Крупнейшие тома", "Largest volumes");
+pub const PENDING_CLAIMS: Text = Text(
+    "PVC в ожидании старше 10 мин",
+    "Pending PVCs older than 10 min",
+);
+pub const RETAINED_VOLUMES: Text = Text(
+    "Освобождённые PV с политикой Retain",
+    "Released PVs with Retain policy",
+);
+pub const MULTIPLE_DEFAULTS: Text =
+    Text("Несколько классов по умолчанию", "Multiple default classes");
+pub const STORAGE_CAPACITY_HINT: Text = Text(
+    "Указана ёмкость томов, а не занятое место. Прочерк означает, что данных нет.",
+    "Capacity, not disk usage. A dash means data is unavailable.",
+);
+pub const TIB: Text = Text("ТиБ", "TiB");
+pub const PIB: Text = Text("ПиБ", "PiB");
 pub const PVC: Text = Text("Запросы томов (PVC)", "Persistent Volume Claims");
 pub const PV: Text = Text("Постоянные тома (PV)", "Persistent Volumes");
 pub const STORAGE_CLASSES: Text = Text("Классы хранения", "Storage Classes");

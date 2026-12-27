@@ -57,6 +57,7 @@ pub(super) const DRIVERS: ResourceKind = ResourceKind {
 };
 pub(super) const STORAGE: ResourceFolder = ResourceFolder {
     id: "storage",
+    overview: Some(crate::core::overview::Overview::Storage),
     label: i18n::STORAGE,
     kinds: &[PVC, PV, CLASSES, ATTACHMENTS, DRIVERS],
 };
@@ -233,12 +234,12 @@ pub(super) fn phase(name: &str) -> Text {
     }
 }
 
-fn status(meta: &ObjectMeta, name: Option<String>) -> Cell {
-    Cell::Label(if meta.deletion_timestamp.is_some() {
+pub(super) fn status(meta: &ObjectMeta, name: Option<String>) -> Text {
+    if meta.deletion_timestamp.is_some() {
         i18n::TERMINATING
     } else {
         phase(name.as_deref().unwrap_or_default())
-    })
+    }
 }
 
 fn text(s: Option<String>) -> Cell {
@@ -331,18 +332,22 @@ fn row(
     }
 }
 
+pub(super) fn claim_class(name: Option<String>) -> String {
+    match name {
+        Some(s) if s.is_empty() => "\"\"".to_owned(),
+        name => name.unwrap_or_else(|| "—".to_owned()),
+    }
+}
+
 fn claim(item: PersistentVolumeClaim) -> ResourceRow {
     let spec = item.spec.unwrap_or_default();
     let state = item.status.unwrap_or_default();
     let meta = item.metadata;
     let fields = [
-        status(&meta, state.phase),
+        Cell::Label(status(&meta, state.phase)),
         capacity(spec.resources.and_then(|r| r.requests)),
         capacity(state.capacity),
-        match spec.storage_class_name {
-            Some(name) if name.is_empty() => value("\"\"".into()),
-            name => link(CLASSES, name),
-        },
+        link(CLASSES, Some(claim_class(spec.storage_class_name))),
         modes(spec.access_modes),
         link(PV, spec.volume_name),
     ];
@@ -403,7 +408,7 @@ fn volume(item: PersistentVolume) -> ResourceRow {
     let spec = item.spec.unwrap_or_default();
     let state = item.status.unwrap_or_default();
     let fields = [
-        status(&item.metadata, state.phase),
+        Cell::Label(status(&item.metadata, state.phase)),
         capacity(spec.capacity),
         modes(spec.access_modes),
         text(spec.persistent_volume_reclaim_policy),

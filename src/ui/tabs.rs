@@ -7,13 +7,14 @@ use gpui::{
 
 use super::{
     Opsman, Status,
-    filters::{Filters, Picker, button},
+    filters::{Filters, Picker, Preset, button},
     header,
     logs::LogView,
     overview::OverviewTab,
     yaml::YamlTab,
 };
 use crate::config::{Layout, Settings};
+use crate::core::overview::Overview;
 use crate::core::{
     ListOptions, LogSource, ResourceKind, ResourceTable, Result, WORKLOAD_PAGE, YamlSource,
 };
@@ -67,6 +68,7 @@ pub(super) struct Tab {
     pub details_height: f32,
     pub log_picker: Option<super::details::LogPicker>,
     pub filters: Filters,
+    preset: Option<Preset>,
     pub page_error: Option<Text>,
     pub rows_scroll: ScrollHandle,
     pub table_scroll: ScrollHandle,
@@ -129,6 +131,7 @@ impl Tab {
 enum Page {
     Overview {
         index: usize,
+        page: Overview,
         view: Entity<OverviewTab>,
     },
     Table(Box<Tab>),
@@ -148,7 +151,14 @@ enum Page {
 impl Page {
     fn label(&self, lang: Language) -> (usize, String) {
         match self {
-            Self::Overview { index, .. } => (*index, lang.get(i18n::OVERVIEW).to_owned()),
+            Self::Overview { index, page, .. } => (
+                *index,
+                lang.get(match page {
+                    Overview::Cluster => i18n::OVERVIEW,
+                    Overview::Storage => i18n::STORAGE_OVERVIEW,
+                })
+                .to_owned(),
+            ),
             Self::Table(tab) => {
                 let kind = lang.get(tab.kind.label);
                 (
@@ -183,14 +193,14 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
-    pub fn overview_active(&self, index: usize) -> bool {
-        matches!(self.items.get(self.active), Some(Page::Overview { index: i, .. }) if *i == index)
+    pub fn overview_active(&self, index: usize, page: Overview) -> bool {
+        matches!(self.items.get(self.active), Some(Page::Overview { index: i, page: p, .. }) if (*i, *p) == (index, page))
     }
 
-    fn overview_position(&self, index: usize) -> Option<usize> {
+    fn overview_position(&self, index: usize, page: Overview) -> Option<usize> {
         self.items
             .iter()
-            .position(|p| matches!(p, Page::Overview { index: i, .. } if *i == index))
+            .position(|p| matches!(p, Page::Overview { index: i, page: target, .. } if (*i, *target) == (index, page)))
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -256,6 +266,7 @@ impl Tabs {
             details_height: 0.45,
             log_picker: None,
             filters: Filters::default(),
+            preset: None,
             page_error: None,
             rows_scroll: ScrollHandle::new(),
             table_scroll: ScrollHandle::new(),
@@ -296,7 +307,7 @@ impl Opsman {
         for page in &mut self.tabs.items {
             match page {
                 Page::Table(tab) => tab.invalidate_namespace(index),
-                Page::Overview { index: i, view } if *i == index => {
+                Page::Overview { index: i, view, .. } if *i == index => {
                     view.update(cx, |tab, _| tab.invalidate());
                 }
                 _ => {}
@@ -308,7 +319,7 @@ impl Opsman {
 
     pub(super) fn load_active_if_needed(&mut self, cx: &mut Context<Self>) {
         match self.tabs.items.get(self.tabs.active) {
-            Some(Page::Overview { index, view }) if view.read(cx).stale => {
+            Some(Page::Overview { index, view, .. }) if view.read(cx).stale => {
                 self.update_overview(*index, cx);
             }
             Some(Page::Table(tab)) if tab.table.is_none() && tab.request.is_none() => {
@@ -321,17 +332,18 @@ impl Opsman {
     pub(super) fn open_overview(
         &mut self,
         index: usize,
+        page: Overview,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
         self.set_expanded(index, true, cx);
-        if let Some(position) = self.tabs.overview_position(index) {
+        if let Some(position) = self.tabs.overview_position(index, page) {
             self.tabs.activate(position);
         } else {
             let owner = cx.weak_entity();
             let view = cx.new(|cx| OverviewTab::new(index, owner, cx));
-            self.tabs.items.push(Page::Overview { index, view });
+            self.tabs.items.push(Page::Overview { index, page, view });
             self.tabs.activate(self.tabs.items.len() - 1);
         }
         self.load_active_if_needed(cx);
@@ -339,12 +351,22 @@ impl Opsman {
     }
 
     pub(super) fn update_overview(&self, index: usize, cx: &mut Context<Self>) {
-        if let Some(position) = self.tabs.overview_position(index)
-            && let Page::Overview { view, .. } = &self.tabs.items[position]
+        if let Some(Page::Overview {
+            index: active,
+            page,
+            view,
+        }) = self.tabs.items.get(self.tabs.active)
+            && *active == index
         {
             view.update(cx, |tab, cx| {
                 let branch = &self.branches[index];
-                tab.refresh(&branch.status, branch.subtype.clone(), &self.runtime, cx)
+                tab.refresh(
+                    *page,
+                    &branch.status,
+                    branch.subtype.clone(),
+                    &self.runtime,
+                    cx,
+                )
             });
         }
     }
@@ -381,6 +403,22 @@ impl Opsman {
         }
     }
 
+    pub(super) fn open_filtered(
+        &mut self,
+        index: usize,
+        kind: ResourceKind,
+        preset: Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.tabs.open(index, kind);
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.preset = Some(preset);
+            self.load_table(false, cx);
+        }
+    }
+
     pub(super) fn open_object(
         &mut self,
         kind: ResourceKind,
@@ -388,8 +426,10 @@ impl Opsman {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.tabs.active().map(|tab| tab.index) else {
-            return;
+        let index = match self.tabs.items.get(self.tabs.active) {
+            Some(Page::Table(tab)) => tab.index,
+            Some(Page::Overview { index, .. }) => *index,
+            _ => return,
         };
         window.focus(&self.focus, cx);
         self.tabs.open_target(index, kind, Some(path));
@@ -538,9 +578,12 @@ impl Opsman {
             } else {
                 if tab.object.is_none()
                     && let Ok(table) = &result
-                    && tab.filters.columns != table.columns
                 {
-                    tab.filters = Filters::new(table, cx);
+                    if let Some(preset) = tab.preset.take() {
+                        tab.filters = Filters::with_preset(table, preset, cx);
+                    } else if tab.filters.columns != table.columns {
+                        tab.filters = Filters::new(table, cx);
+                    }
                 }
                 tab.table = Some(result);
             }
@@ -566,7 +609,13 @@ impl Opsman {
         let colors = &self.colors;
         let object = tab.and_then(|t| t.object.as_ref());
         let panel = match page {
-            Page::Overview { index, .. } => div().id(("overview-panel", *index)),
+            Page::Overview { index, page, .. } => div().id((
+                match page {
+                    Overview::Cluster => "overview-panel",
+                    Overview::Storage => "storage-overview-panel",
+                },
+                *index,
+            )),
             Page::Table(tab) => match object {
                 Some(path) => div().id(gpui::SharedString::from(format!(
                     "object-{index}-{}-{path}",

@@ -24,6 +24,42 @@ struct Field {
     input: Option<Entity<Input>>,
 }
 
+#[derive(Clone)]
+pub(super) enum Preset {
+    All,
+    Status(Text),
+    Exact(Text, String),
+    Retained,
+    PendingBefore(jiff::Timestamp),
+}
+
+impl Preset {
+    fn query(&self, column: Text) -> (Query, Option<String>) {
+        let value = match self {
+            Self::PendingBefore(_) if column == i18n::STATUS => {
+                return (Query::Choices(vec![i18n::PENDING]), None);
+            }
+            Self::PendingBefore(cutoff) if column == i18n::CREATED => {
+                return (
+                    Query::Before(jiff::tz::Offset::UTC.to_datetime(*cutoff)),
+                    None,
+                );
+            }
+            Self::Status(state) if column == i18n::STATUS => {
+                return (Query::Choices(vec![*state]), None);
+            }
+            Self::Retained if column == i18n::STATUS => {
+                return (Query::Choices(vec![i18n::RELEASED]), None);
+            }
+            Self::Retained if column == i18n::RECLAIM_POLICY => "Retain",
+            Self::Exact(label, value) if *label == column => value,
+            _ => return (Query::Any, None),
+        };
+        let pattern = format!("^{}$", regex::escape(value));
+        (Query::parse(FilterKind::Regex, &pattern), Some(pattern))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Filters {
     pub columns: &'static [(Text, FilterKind)],
@@ -33,6 +69,18 @@ pub(super) struct Filters {
 }
 
 impl Filters {
+    pub fn with_preset(table: &ResourceTable, preset: Preset, cx: &mut Context<Opsman>) -> Self {
+        let mut filters = Self::new(table, cx);
+        for (&(label, _), field) in filters.columns.iter().zip(&mut filters.fields) {
+            let (query, pattern) = preset.query(label);
+            field.query = query;
+            if let (Some(input), Some(pattern)) = (&field.input, pattern) {
+                input.update(cx, |input, _| input.text = pattern);
+            }
+        }
+        filters
+    }
+
     pub fn new(table: &ResourceTable, cx: &mut Context<Opsman>) -> Self {
         let mut filters = Self {
             columns: table.columns,
@@ -261,6 +309,7 @@ impl Opsman {
                         .join(", "),
                     Query::Dates(from, to) if from == to => from.to_string(),
                     Query::Dates(from, to) => format!("{from}–{to}"),
+                    Query::Before(time) => format!("< {} UTC", time.strftime("%Y-%m-%d %H:%M:%S")),
                     _ if kind == FilterKind::DateRange => lang.get(i18n::RANGE).to_owned(),
                     _ => lang.get(i18n::ALL).to_owned(),
                 };
@@ -359,6 +408,42 @@ impl Opsman {
 mod tests {
     use super::*;
     use crate::core::Cell;
+
+    #[test]
+    fn storage_presets_match_exact_values_and_intersect_issue_conditions() {
+        let class = Preset::Exact(i18n::STORAGE_CLASS, "fast.io".into());
+        let (query, _) = class.query(i18n::STORAGE_CLASS);
+        assert!(query.matches(&Cell::Value("fast.io".into())));
+        assert!(!query.matches(&Cell::Value("fast-io".into())));
+        assert!(!query.matches(&Cell::Value("fast.io2".into())));
+        let retained = Preset::Retained;
+        assert!(
+            retained
+                .query(i18n::STATUS)
+                .0
+                .matches(&Cell::Label(i18n::RELEASED))
+        );
+        assert!(
+            !retained
+                .query(i18n::RECLAIM_POLICY)
+                .0
+                .matches(&Cell::Value("Delete".into()))
+        );
+        let pending = Preset::PendingBefore("2026-01-01T12:00:00Z".parse().unwrap());
+        let created = |time: &str| Cell::DateTime {
+            text: String::new(),
+            utc: time.parse().unwrap(),
+        };
+        let (query, _) = pending.query(i18n::CREATED);
+        assert!(query.matches(&created("2026-01-01T11:59:59")));
+        assert!(!query.matches(&created("2026-01-01T12:00:00")));
+        assert!(
+            !pending
+                .query(i18n::STATUS)
+                .0
+                .matches(&Cell::Label(i18n::BOUND))
+        );
+    }
 
     #[test]
     fn filters_intersect_columns_but_accept_any_selected_label() {

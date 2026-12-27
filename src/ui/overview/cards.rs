@@ -94,14 +94,17 @@ fn status<T>(value: &Option<Result<T>>, lang: Language) -> &'static str {
 }
 
 impl OverviewTab {
-    pub(super) fn info(&self, colors: &Palette, lang: Language) -> Div {
-        let updated = if self.request.is_some() {
+    pub(super) fn updated(&self, lang: Language) -> String {
+        if self.request.is_some() {
             lang.get(i18n::LOADING).to_owned()
         } else {
             self.updated
                 .map(|t| format!("{} {} UTC", lang.get(i18n::UPDATED), t.strftime("%H:%M:%S")))
                 .unwrap_or_default()
-        };
+        }
+    }
+
+    pub(super) fn info(&self, colors: &Palette, lang: Language) -> Div {
         let entry = |label: &'static str, text: String| {
             div()
                 .min_w_0()
@@ -164,7 +167,12 @@ impl OverviewTab {
                     .child(div().size(px(8.)).rounded_full().bg(rgb(0x24a574)))
                     .child(div().text_xs().child(lang.get(i18n::CONNECTED)))
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(colors.muted).child(updated)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(self.updated(lang)),
+                    ),
             )
             .child(fields)
     }

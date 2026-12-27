@@ -49,6 +49,7 @@ const CRON_JOBS: ResourceKind = ResourceKind {
 
 pub(super) const WORKLOADS: ResourceFolder = ResourceFolder {
     id: "workloads",
+    overview: None,
     label: i18n::WORKLOADS,
     kinds: &[
         PODS,

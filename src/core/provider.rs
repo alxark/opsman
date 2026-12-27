@@ -19,6 +19,7 @@ pub struct ResourceKind {
 pub struct ResourceFolder {
     pub id: &'static str,
     pub label: Text,
+    pub overview: Option<super::overview::Overview>,
     pub kinds: &'static [ResourceKind],
 }
 
@@ -131,7 +132,7 @@ pub enum Cell {
     Link(ResourceKind, String),
     DateTime {
         text: String,
-        utc: jiff::civil::Date,
+        utc: jiff::civil::DateTime,
     },
     Label(Text),
 }
@@ -157,6 +158,7 @@ pub trait Provider: Send + Sync {
 pub trait Session: Send + Sync {
     async fn overview(
         &self,
+        page: super::overview::Overview,
         namespace: Option<&str>,
         updates: tokio::sync::mpsc::Sender<super::overview::Update>,
     );

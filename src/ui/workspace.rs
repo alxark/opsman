@@ -133,7 +133,7 @@ fn cell_tip(value: &gpui::SharedString, label: &str, rendered: &str) -> Option<s
     (rendered != label).then(|| super::TextTip(value.clone()))
 }
 
-fn cell(index: usize, width: Pixels, value: impl Into<gpui::SharedString>) -> Div {
+pub(super) fn truncated(index: usize, value: impl Into<gpui::SharedString>) -> Div {
     let value = value.into();
     let label = if value.contains(['\r', '\n']) {
         value.replace(['\r', '\n'], " ").into()
@@ -146,13 +146,21 @@ fn cell(index: usize, width: Pixels, value: impl Into<gpui::SharedString>) -> Di
         gpui::InteractiveText::new(("resource-cell", index), text).tooltip(move |_, _, cx| {
             cell_tip(&value, &label, &layout.text()).map(|tip| cx.new(|_| tip).into())
         });
-    div().relative().flex_none().w(width).px_3().py_2().child(
-        div()
-            .min_w_0()
-            .truncate()
-            .text_ellipsis_middle()
-            .child(text),
-    )
+    div()
+        .min_w_0()
+        .truncate()
+        .text_ellipsis_middle()
+        .child(text)
+}
+
+fn cell(index: usize, width: Pixels, value: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(width)
+        .px_3()
+        .py_2()
+        .child(truncated(index, value))
 }
 
 fn table_row(colors: &Palette) -> Div {
@@ -184,6 +192,21 @@ pub(super) fn sort_counts(counts: &mut [(Text, usize)]) {
     });
 }
 
+pub(super) fn state_color(colors: &Palette, state: Text) -> gpui::Rgba {
+    match state {
+        i18n::RUNNING
+        | i18n::HEALTHY
+        | i18n::ENABLED
+        | i18n::BOUND
+        | i18n::ATTACHED
+        | i18n::DEFAULT_CLASS => rgb(0x24a574),
+        i18n::SUCCEEDED | i18n::AVAILABLE => colors.accent,
+        i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => rgb(0xe4a11b),
+        i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => colors.error,
+        _ => colors.muted,
+    }
+}
+
 pub(super) fn stacked_bar(
     colors: &Palette,
     lang: Language,
@@ -198,18 +221,7 @@ pub(super) fn stacked_bar(
         .overflow_hidden();
     let mut labels = div().flex().flex_wrap().items_center().gap_1();
     for &(state, count) in counts {
-        let color = match state {
-            i18n::RUNNING
-            | i18n::HEALTHY
-            | i18n::ENABLED
-            | i18n::BOUND
-            | i18n::ATTACHED
-            | i18n::DEFAULT_CLASS => rgb(0x24a574),
-            i18n::SUCCEEDED | i18n::AVAILABLE => colors.accent,
-            i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => rgb(0xe4a11b),
-            i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => colors.error,
-            _ => colors.muted,
-        };
+        let color = state_color(colors, state);
         bar = bar.child(
             div()
                 .w(relative(count as f32 / total as f32))

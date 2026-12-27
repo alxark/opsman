@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use super::{Opsman, Palette, Status, header};
-use crate::core::ResourceKind;
+use crate::core::{ResourceKind, overview::Overview};
 use crate::i18n::{self, Language};
 
 const FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/folder.svg");
@@ -89,6 +89,24 @@ fn disclosure(colors: &Palette, expanded: bool) -> Div {
         .child(if expanded { "▾" } else { "▸" })
 }
 
+fn leaf(
+    colors: &Palette,
+    id: (&'static str, usize),
+    title: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    row(colors, id, title.to_owned())
+        .aria_selected(selected)
+        .flex_1()
+        .min_w_0()
+        .when(selected, |row| {
+            row.bg(colors.selection).text_color(colors.selected_text)
+        })
+        .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
+        .child(folder_icon(colors))
+        .child(div().min_w_0().truncate().child(title))
+}
+
 impl Opsman {
     fn resource_row(
         &self,
@@ -102,19 +120,9 @@ impl Opsman {
             .tabs
             .active()
             .is_some_and(|s| s.index == index && s.kind == kind && s.object.is_none());
-        row(colors, (kind.id, index), lang.get(kind.label).to_owned())
-            .aria_selected(selected)
-            .flex_1()
-            .min_w_0()
-            .when(selected, |row| {
-                row.bg(colors.selection).text_color(colors.selected_text)
-            })
-            .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
-            .child(folder_icon(colors))
-            .child(div().min_w_0().truncate().child(lang.get(kind.label)))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.open_tab(index, kind, window, cx)),
-            )
+        leaf(colors, (kind.id, index), lang.get(kind.label), selected).on_click(
+            cx.listener(move |this, _, window, cx| this.open_tab(index, kind, window, cx)),
+        )
     }
 
     pub(super) fn sidebar(
@@ -140,7 +148,7 @@ impl Opsman {
 
         for (index, branch) in self.branches.iter().enumerate() {
             let connection = &branch.connection;
-            let selected = self.tabs.overview_active(index);
+            let selected = self.tabs.overview_active(index, Overview::Cluster);
             let expanded = branch.expanded;
             let toggle = lang.get(if expanded {
                 i18n::COLLAPSE
@@ -213,7 +221,9 @@ impl Opsman {
                             )
                         })
                         .on_click(cx.listener(
-                            move |this, _, window, cx| this.open_overview(index, window, cx),
+                            move |this, _, window, cx| {
+                                this.open_overview(index, Overview::Cluster, window, cx)
+                            },
                         )),
                     ),
             );
@@ -274,6 +284,29 @@ impl Opsman {
                                 .child(toggle),
                         );
                         if expanded {
+                            if let Some(page) = folder.overview {
+                                let overview = leaf(
+                                    colors,
+                                    ("storage-overview", index),
+                                    lang.get(i18n::OVERVIEW),
+                                    self.tabs.overview_active(index, page),
+                                )
+                                .aria_level(3)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_overview(index, page, window, cx)
+                                }));
+                                tree = tree.child(
+                                    div()
+                                        .flex()
+                                        .pl(px(26.))
+                                        .child(tree_guide(
+                                            colors,
+                                            false,
+                                            position + 1 < folders.len(),
+                                        ))
+                                        .child(overview),
+                                );
+                            }
                             for (i, &kind) in folder.kinds.iter().enumerate() {
                                 tree = tree.child(
                                     div()

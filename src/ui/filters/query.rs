@@ -16,6 +16,7 @@ pub(in crate::ui) enum Query {
     Network(IpAddr, u8),
     Choices(Vec<Text>),
     Dates(Date, Date),
+    Before(jiff::civil::DateTime),
     Invalid(Text),
 }
 
@@ -83,7 +84,10 @@ impl Query {
                 common >= u32::from(*prefix)
             }
             (Self::Choices(choices), Cell::Label(label)) => choices.contains(label),
-            (Self::Dates(start, end), Cell::DateTime { utc, .. }) => start <= utc && utc <= end,
+            (Self::Dates(start, end), Cell::DateTime { utc, .. }) => {
+                (*start..=*end).contains(&utc.date())
+            }
+            (Self::Before(cutoff), Cell::DateTime { utc, .. }) => utc < cutoff,
             _ => false,
         }
     }
@@ -131,8 +135,8 @@ mod tests {
     #[test]
     fn dates_include_both_days_but_not_missing_dates() {
         let range = Query::Dates(date(2024, 2, 29), date(2024, 3, 1));
-        let day = |utc| Cell::DateTime {
-            utc,
+        let day = |utc: Date| Cell::DateTime {
+            utc: utc.at(23, 59, 59, 0),
             text: String::new(),
         };
         assert!(range.matches(&day(date(2024, 2, 29))));

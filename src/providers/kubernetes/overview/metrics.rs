@@ -16,7 +16,7 @@ use crate::{
 
 type Quantities = BTreeMap<String, Quantity>;
 
-fn quantity(raw: &str) -> Option<f64> {
+pub(super) fn quantity(raw: &str) -> Option<f64> {
     let number = raw.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let factor = match &raw[number.len()..] {
         "" => 1.,

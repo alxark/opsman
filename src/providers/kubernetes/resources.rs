@@ -62,7 +62,7 @@ pub(super) fn link(kind: ResourceKind, path: Option<String>) -> Cell {
 pub(super) fn timestamp(time: Option<Time>) -> Cell {
     time.map(|time| Cell::DateTime {
         text: time.0.strftime("%Y-%m-%d %H:%M:%S").to_string(),
-        utc: jiff::tz::Offset::UTC.to_datetime(time.0).date(),
+        utc: jiff::tz::Offset::UTC.to_datetime(time.0),
     })
     .unwrap_or_else(|| Cell::Value("—".to_owned()))
 }
@@ -216,10 +216,11 @@ impl Session for Cluster {
 
     async fn overview(
         &self,
+        page: crate::core::overview::Overview,
         namespace: Option<&str>,
         updates: tokio::sync::mpsc::Sender<crate::core::overview::Update>,
     ) {
-        super::overview::load(self, namespace, updates).await;
+        super::overview::load(self, page, namespace, updates).await;
     }
 
     fn resources(&self) -> &'static [ResourceKind] {
@@ -251,11 +252,13 @@ impl Session for Cluster {
 
     async fn inspect(&self, query: &Inspection) -> Result<Report> {
         match query {
-            Inspection::Events { namespace, uid } => {
-                super::overview::events(self, namespace.as_deref(), Some(uid))
-                    .await
-                    .map(Report::Events)
-            }
+            Inspection::Events { namespace, uid } => super::overview::events(
+                self,
+                namespace.as_deref(),
+                super::overview::EventScope::Object(uid),
+            )
+            .await
+            .map(Report::Events),
             Inspection::Related {
                 source,
                 namespace,

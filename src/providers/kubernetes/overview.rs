@@ -1,5 +1,6 @@
 mod metrics;
 mod phases;
+mod volumes;
 
 use std::cmp::Reverse;
 
@@ -27,11 +28,19 @@ use super::{
 };
 use crate::core::{
     ResourceKind, Result, Session,
-    overview::{Event, Update, add_state},
+    overview::{Event, Overview, Update, add_state},
 };
 use crate::i18n::{self, Text};
 
-pub(super) async fn load(cluster: &Cluster, namespace: Option<&str>, updates: Sender<Update>) {
+pub(super) async fn load(
+    cluster: &Cluster,
+    page: Overview,
+    namespace: Option<&str>,
+    updates: Sender<Update>,
+) {
+    if page == Overview::Storage {
+        return volumes::load(cluster, namespace, &updates).await;
+    }
     let url = &cluster.log_config.cluster_url;
     let endpoint = url
         .authority()
@@ -69,7 +78,7 @@ pub(super) async fn load(cluster: &Cluster, namespace: Option<&str>, updates: Se
             }
         },
         async {
-            let result = events(cluster, namespace, None).await;
+            let result = events(cluster, namespace, EventScope::All).await;
             let _ = updates.send(Update::Events(result)).await;
         },
     );
@@ -281,16 +290,22 @@ fn event(cluster: &Cluster, item: KubeEvent) -> Event {
     }
 }
 
+pub(super) enum EventScope<'a> {
+    All,
+    Object(&'a str),
+    Storage,
+}
+
 pub(super) async fn events(
     cluster: &Cluster,
     namespace: Option<&str>,
-    uid: Option<&str>,
+    scope: EventScope<'_>,
 ) -> Result<Vec<Event>> {
     if namespace.is_some_and(|ns| !super::valid_label(ns)) {
         return Err(i18n::API_ERROR);
     }
     let mut params = ListParams::default();
-    if let Some(uid) = uid {
+    if let EventScope::Object(uid) = scope {
         if uid.is_empty() || uid.contains([',', '=', '\\']) {
             return Err(i18n::API_ERROR);
         }
@@ -303,7 +318,37 @@ pub(super) async fn events(
         "LIST events",
         params,
         |item: KubeEvent| {
-            if uid.is_none() || item.involved_object.uid.as_deref() == uid {
+            let object = &item.involved_object;
+            let include = match scope {
+                EventScope::All => true,
+                EventScope::Object(uid) => object.uid.as_deref() == Some(uid),
+                EventScope::Storage => {
+                    matches!(
+                        object.kind.as_deref(),
+                        Some(
+                            "PersistentVolumeClaim"
+                                | "PersistentVolume"
+                                | "StorageClass"
+                                | "VolumeAttributesClass"
+                                | "VolumeAttachment"
+                                | "CSIDriver"
+                                | "CSINode"
+                        )
+                    ) || (object.kind.as_deref() == Some("Pod")
+                        && matches!(
+                            item.reason.as_deref(),
+                            Some(
+                                "FailedMount"
+                                    | "FailedAttachVolume"
+                                    | "FailedMapVolume"
+                                    | "FailedUnmount"
+                                    | "FailedUnmapVolume"
+                                    | "SuccessfulAttachVolume"
+                            )
+                        ))
+                }
+            };
+            if include {
                 items.push(event(cluster, item));
             }
         },
