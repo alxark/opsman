@@ -882,6 +882,14 @@ fn storage_discovery_scope_pagination_summaries_and_yaml() {
         let volumes = "/api/v1/persistentvolumes";
         let sc = "/apis/storage.k8s.io/v1/storageclasses";
         let vac = "/apis/storage.k8s.io/v1/volumeattributesclasses";
+        let attachments = "/apis/storage.k8s.io/v1/volumeattachments";
+        let drivers = "/apis/storage.k8s.io/v1/csidrivers";
+        let va = r#"{"items":[{"metadata":{"name":"a"},"spec":{"attacher":"test.csi","nodeName":"node-1","source":{"persistentVolumeName":"disk"}},
+            "status":{"attached":true,"attachmentMetadata":{"device":"/dev/test"},"detachError":{"time":"2026-01-02T03:04:05Z","message":"busy","errorCode":9}}},
+            {"metadata":{"name":"b"},"spec":{},"status":{"attached":true}},
+            {"metadata":{"name":"c"},"spec":{}}]}"#;
+        let csi = r#"{"items":[{"metadata":{"name":"test.csi"},"spec":{"podInfoOnMount":true,"requiresRepublish":true,
+            "tokenRequests":[{"audience":"test","expirationSeconds":600}]}}]}"#;
         for (path, query, body) in [
             ("/apis/storage.k8s.io/v1", "", discovery),
             (claims, "limit=100", pvc),
@@ -916,6 +924,10 @@ fn storage_discovery_scope_pagination_summaries_and_yaml() {
             (sc, "limit=500", classes),
             (vac, "limit=100", attributes),
             (vac, "limit=500", attributes),
+            (attachments, "limit=100", va),
+            (attachments, "limit=500", va),
+            (drivers, "limit=100", csi),
+            (drivers, "limit=500", csi),
         ] {
             let (mut stream, _) = server.accept().unwrap();
             let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
@@ -953,7 +965,7 @@ fn storage_discovery_scope_pagination_summaries_and_yaml() {
             let table = cluster.list(kind, &options).await.unwrap();
             let row = &table.rows[0];
             assert_eq!(row.cells.len(), table.columns.len());
-            let [ResourceAction::Yaml { title, source }] = &row.actions[..] else {
+            let Some(ResourceAction::Yaml { title, source }) = row.actions.last() else {
                 panic!("missing YAML")
             };
             let counts = cluster
@@ -1013,12 +1025,229 @@ fn storage_discovery_scope_pagination_summaries_and_yaml() {
                     assert_eq!(counts, [(i18n::TOTAL, 1)]);
                     assert_eq!(title, "VolumeAttributesClass/gold");
                 }
+                storage::ATTACHMENTS => {
+                    assert_eq!(
+                        cells,
+                        [
+                            "a", "disk", "node-1", "test.csi", "Yes", "—", "[9] busy", "—"
+                        ]
+                    );
+                    assert_eq!(detail(i18n::DETACH_TIME), "2026-01-02 03:04:05");
+                    assert_eq!(detail(i18n::ATTACH_METADATA), "device=/dev/test");
+                    assert_eq!(
+                        counts,
+                        [(i18n::FAILED, 1), (i18n::ATTACHED, 1), (i18n::PENDING, 1)]
+                    );
+                    assert_eq!(title, "VolumeAttachment/a");
+                }
+                storage::DRIVERS => {
+                    assert_eq!(cells, ["test.csi", "Yes", "Yes", "No", "Persistent", "—"]);
+                    assert_eq!(detail(i18n::TOKEN_REQUESTS), "test (600s)");
+                    assert_eq!(detail(i18n::REPUBLISH), "Yes");
+                    assert_eq!(counts, [(i18n::TOTAL, 1)]);
+                    assert_eq!(title, "CSIDriver/test.csi");
+                }
                 _ => panic!("unexpected storage resource"),
             }
         }
     });
     mock.join().unwrap();
-    assert_eq!(traffic(&tracker).completed, 13);
+    assert_eq!(traffic(&tracker).completed, 17);
+}
+
+#[test]
+fn storage_links_fetch_the_exact_object_and_scope_events_and_consumers() {
+    use crate::core::{Inspection, Report};
+    use storage::{ATTACHMENTS, DRIVERS, PV, PVC};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}", server.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = thread::spawn(move || {
+        let events = "/api/v1/namespaces/dev/events";
+        let pods = "/api/v1/namespaces/dev/pods";
+        let attachments = "/apis/storage.k8s.io/v1/volumeattachments";
+        let denied = r#"{"status":"Failure","message":"denied","reason":"Forbidden","code":403}"#;
+        for (path, query, status, body) in [
+            (
+                "/api/v1/namespaces/dev/persistentvolumeclaims/data",
+                "",
+                "200 OK",
+                r#"{"metadata":{"namespace":"dev","name":"data","uid":"uid-1"},"spec":{"volumeName":"disk","storageClassName":"fast"}}"#,
+            ),
+            (
+                events,
+                "limit=500",
+                "200 OK",
+                r#"{"metadata":{"continue":"next"},"items":[
+                {"involvedObject":{"uid":"old"},"reason":"stale"},
+                {"involvedObject":{"uid":"uid-1"},"reason":"scheduled","lastTimestamp":"2026-01-01T10:00:00Z"}]}"#,
+            ),
+            (
+                events,
+                "continue=next",
+                "200 OK",
+                r#"{"items":[{"involvedObject":{"uid":"uid-1"},
+                "type":"Warning","reason":"failed","message":"no capacity","count":3,"lastTimestamp":"2026-01-02T10:00:00Z"}]}"#,
+            ),
+            (
+                pods,
+                "limit=500",
+                "200 OK",
+                r#"{"metadata":{"continue":"more"},"items":[
+                {"metadata":{"namespace":"dev","name":"other"},"spec":{"volumes":[{"persistentVolumeClaim":{"claimName":"data-2"}}]}}]}"#,
+            ),
+            (
+                pods,
+                "continue=more",
+                "200 OK",
+                r#"{"items":[{"metadata":{"namespace":"dev","name":"db"},
+                "spec":{"volumes":[{"persistentVolumeClaim":{"claimName":"data"}},{"persistentVolumeClaim":{"claimName":"data"}}]}}]}"#,
+            ),
+            (
+                "/api/v1/namespaces/dev/pods/db",
+                "",
+                "200 OK",
+                r#"{"metadata":{"namespace":"dev","name":"db"},
+                "spec":{"volumes":[{"persistentVolumeClaim":{"claimName":"data"}}]}}"#,
+            ),
+            (
+                attachments,
+                "limit=500",
+                "200 OK",
+                r#"{"items":[
+                {"metadata":{"name":"a"},"spec":{"source":{"persistentVolumeName":"disk"}}},
+                {"metadata":{"name":"b"},"spec":{"source":{"persistentVolumeName":"other"}}}]}"#,
+            ),
+            (
+                "/apis/storage.k8s.io/v1/csinodes",
+                "limit=500",
+                "200 OK",
+                r#"{"items":[
+                {"metadata":{"name":"node-1"},"spec":{"drivers":[{"name":"test.csi"}]}},
+                {"metadata":{"name":"node-2"},"spec":{"drivers":[{"name":"other.csi"}]}}]}"#,
+            ),
+            (
+                "/api/v1/nodes/node-1",
+                "",
+                "200 OK",
+                r#"{"metadata":{"name":"node-1"}}"#,
+            ),
+            (
+                "/api/v1/events",
+                "involvedObject.uid",
+                "403 Forbidden",
+                denied,
+            ),
+            (
+                "/api/v1/persistentvolumes/gone",
+                "",
+                "404 Not Found",
+                r#"{"status":"Failure","message":"gone","reason":"NotFound","code":404}"#,
+            ),
+        ] {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            let line = lines.next().unwrap();
+            let uri: http::Uri = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert!(line.starts_with("GET "));
+            assert_eq!(uri.path(), path);
+            assert!(line.contains(query), "{line}");
+            if path == events {
+                assert!(
+                    line.contains("fieldSelector=involvedObject.uid%3Duid-1"),
+                    "{line}"
+                );
+            }
+            assert!(lines.any(|line| line.is_empty()));
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let tracker = RequestTracker::default();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cluster = Cluster::new(
+            Config::new(uri),
+            tracker.for_connection("kubernetes", "test"),
+        )
+        .unwrap();
+        let object = |path: &str| ListOptions {
+            object: Some(path.into()),
+            ..Default::default()
+        };
+        for (kind, path) in [
+            (PVC, "data"),
+            (PV, "dev/data"),
+            (PVC, "dev/../bad"),
+            (PV, "bad?query"),
+        ] {
+            assert_eq!(
+                cluster.list(kind, &object(path)).await.err(),
+                Some(i18n::API_ERROR)
+            );
+        }
+        let table = cluster.list(PVC, &object("dev/data")).await.unwrap();
+        let row = &table.rows[0];
+        assert!(matches!(&row.cells[7], Cell::Link(PV, path) if path == "disk"));
+        let [
+            ResourceAction::Inspect(events),
+            ResourceAction::Inspect(pods),
+            ResourceAction::Yaml { .. },
+        ] = row.actions.as_slice()
+        else {
+            panic!("missing actions")
+        };
+        let Report::Events(events) = cluster.inspect(events).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(events.len(), 2);
+        assert_eq!((&*events[0].reason, events[0].count), ("failed", 3));
+        let Report::Links(workloads::PODS, paths) = cluster.inspect(pods).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(paths, ["dev/db"]);
+        let pod = cluster
+            .list(workloads::PODS, &object(&paths[0]))
+            .await
+            .unwrap();
+        assert!(
+            pod.rows[0]
+                .details
+                .iter()
+                .any(|(_, cell)| matches!(cell, Cell::Link(PVC, path) if path == "dev/data"))
+        );
+        for (source, name, target, expected) in [
+            (PV, "disk", ATTACHMENTS, "a"),
+            (DRIVERS, "test.csi", resources::NODES, "node-1"),
+        ] {
+            let query = Inspection::Related {
+                source,
+                namespace: None,
+                name: name.into(),
+                target,
+            };
+            let Report::Links(kind, paths) = cluster.inspect(&query).await.unwrap() else {
+                panic!()
+            };
+            assert!(kind == target);
+            assert_eq!(paths, [expected]);
+        }
+        let nodes = cluster
+            .list(resources::NODES, &object("node-1"))
+            .await
+            .unwrap();
+        assert_eq!(nodes.rows[0].cells[0].display(En), "node-1");
+        let query = Inspection::Events {
+            namespace: None,
+            uid: "uid-2".into(),
+        };
+        assert_eq!(cluster.inspect(&query).await.err(), Some(i18n::FORBIDDEN));
+        assert_eq!(
+            cluster.list(PV, &object("gone")).await.err(),
+            Some(i18n::RESOURCE_GONE)
+        );
+        assert_eq!(traffic(&tracker).completed, 11);
+    });
+    mock.join().unwrap();
 }
 
 #[test]
@@ -1108,7 +1337,8 @@ fn workloads_list_all_namespaces_with_filterable_columns_and_details() {
                 ));
                 for ((_, filter), cell) in table.columns.iter().zip(&row.cells) {
                     match (filter, cell) {
-                        (FilterKind::Regex | FilterKind::Ip, Cell::Value(_)) => {}
+                        (FilterKind::Regex | FilterKind::Ip, Cell::Value(_))
+                        | (FilterKind::Regex, Cell::Link(..)) => {}
                         (FilterKind::Multi(choices), Cell::Label(label)) => {
                             assert!(choices.contains(label))
                         }

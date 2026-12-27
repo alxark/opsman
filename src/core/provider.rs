@@ -73,7 +73,27 @@ pub trait YamlSource: Send + Sync {
     async fn load(&self) -> Result<String>;
 }
 
+#[derive(Clone)]
+pub enum Inspection {
+    Events {
+        namespace: Option<String>,
+        uid: String,
+    },
+    Related {
+        source: ResourceKind,
+        namespace: Option<String>,
+        name: String,
+        target: ResourceKind,
+    },
+}
+
+pub enum Report {
+    Events(Vec<super::overview::Event>),
+    Links(ResourceKind, Vec<String>),
+}
+
 pub enum ResourceAction {
+    Inspect(Inspection),
     Yaml {
         title: String,
         source: Arc<dyn YamlSource>,
@@ -90,6 +110,7 @@ pub const WORKLOAD_PAGE: u32 = 100;
 #[derive(Clone)]
 pub struct ListOptions {
     pub namespace: Option<String>,
+    pub object: Option<String>,
     pub token: Option<String>,
     pub limit: u32,
 }
@@ -98,6 +119,7 @@ impl Default for ListOptions {
     fn default() -> Self {
         Self {
             namespace: None,
+            object: None,
             token: None,
             limit: WORKLOAD_PAGE,
         }
@@ -106,6 +128,7 @@ impl Default for ListOptions {
 
 pub enum Cell {
     Value(String),
+    Link(ResourceKind, String),
     DateTime {
         text: String,
         utc: jiff::civil::Date,
@@ -116,7 +139,7 @@ pub enum Cell {
 impl Cell {
     pub fn display(&self, language: Language) -> &str {
         match self {
-            Self::Value(value) | Self::DateTime { text: value, .. } => value,
+            Self::Value(value) | Self::Link(_, value) | Self::DateTime { text: value, .. } => value,
             Self::Label(label) => language.get(*label),
         }
     }
@@ -146,4 +169,5 @@ pub trait Session: Send + Sync {
     fn folders(&self) -> &'static [ResourceFolder];
     async fn namespaces(&self) -> Result<Vec<String>>;
     async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable>;
+    async fn inspect(&self, query: &Inspection) -> Result<Report>;
 }

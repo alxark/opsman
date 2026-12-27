@@ -170,7 +170,12 @@ fn state_counts(states: impl Iterator<Item = Text>) -> Vec<(Text, usize)> {
 
 pub(super) fn sort_counts(counts: &mut [(Text, usize)]) {
     counts.sort_by_key(|&(state, _)| match state {
-        i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED | i18n::BOUND | i18n::DEFAULT_CLASS => 0,
+        i18n::RUNNING
+        | i18n::HEALTHY
+        | i18n::ENABLED
+        | i18n::BOUND
+        | i18n::ATTACHED
+        | i18n::DEFAULT_CLASS => 0,
         i18n::SUCCEEDED | i18n::AVAILABLE => 1,
         i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => 2,
         i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => 3,
@@ -194,9 +199,12 @@ pub(super) fn stacked_bar(
     let mut labels = div().flex().flex_wrap().items_center().gap_1();
     for &(state, count) in counts {
         let color = match state {
-            i18n::RUNNING | i18n::HEALTHY | i18n::ENABLED | i18n::BOUND | i18n::DEFAULT_CLASS => {
-                rgb(0x24a574)
-            }
+            i18n::RUNNING
+            | i18n::HEALTHY
+            | i18n::ENABLED
+            | i18n::BOUND
+            | i18n::ATTACHED
+            | i18n::DEFAULT_CLASS => rgb(0x24a574),
             i18n::SUCCEEDED | i18n::AVAILABLE => colors.accent,
             i18n::PARTIAL | i18n::PENDING | i18n::RELEASED => rgb(0xe4a11b),
             i18n::UNAVAILABLE | i18n::FAILED | i18n::NOT_READY_COUNT | i18n::LOST => colors.error,
@@ -415,6 +423,10 @@ impl Opsman {
             Some(Err(error)) => {
                 panel.child(message(colors, lang.get(*error)).text_color(colors.error))
             }
+            Some(Ok(table)) if selected.object.is_some() => panel.children(
+                self.details(table, 0, available, cx)
+                    .map(|view| view.flex_1()),
+            ),
             Some(Ok(table)) => {
                 let layout = cx.global::<Settings>().layout;
                 let filters = &selected.filters;

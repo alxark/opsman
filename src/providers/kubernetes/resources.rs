@@ -9,10 +9,10 @@ use kube::{
     core::{ObjectList, Request},
 };
 
-use super::{Cluster, api_error, storage, workloads};
+use super::{Cluster, api_error, storage, valid_component, valid_label, workloads};
 use crate::core::{
-    Cell, FilterKind, ListOptions, ResourceFolder, ResourceKind, ResourceRow, ResourceTable,
-    Result, Session, SummaryRequest,
+    Cell, FilterKind, Inspection, ListOptions, Report, ResourceFolder, ResourceKind, ResourceRow,
+    ResourceTable, Result, Session, SummaryRequest,
 };
 use crate::i18n::{self, Text};
 
@@ -35,6 +35,30 @@ pub(super) fn value(s: String) -> Cell {
     Cell::Value(if s.is_empty() { "—".to_owned() } else { s })
 }
 
+pub(super) fn valid_object(name: &str, namespace: Option<&str>, namespaced: bool) -> bool {
+    name.len() <= 253
+        && name.split('.').all(valid_component)
+        && namespace.is_some() == namespaced
+        && namespace.is_none_or(valid_label)
+}
+
+fn object_path(kind: ResourceKind, path: &str) -> Option<(Option<&str>, &str)> {
+    let (namespace, name) = match path.split_once('/') {
+        Some((ns, name)) => (Some(ns), name),
+        None => (None, path),
+    };
+    valid_object(name, namespace, kind.namespaced).then_some((namespace, name))
+}
+
+pub(super) fn link(kind: ResourceKind, path: Option<String>) -> Cell {
+    let path = path.unwrap_or_default();
+    if object_path(kind, &path).is_some() {
+        Cell::Link(kind, path)
+    } else {
+        value(path)
+    }
+}
+
 pub(super) fn timestamp(time: Option<Time>) -> Cell {
     time.map(|time| Cell::DateTime {
         text: time.0.strftime("%Y-%m-%d %H:%M:%S").to_string(),
@@ -53,6 +77,26 @@ pub(super) async fn table<K>(
 where
     K: Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
 {
+    if let Some(path) = &options.object {
+        let (namespace, name) = object_path(kind, path).ok_or(i18n::API_ERROR)?;
+        let get = Request::new(K::url_path(&(), namespace))
+            .get(name, &Default::default())
+            .map_err(|_| i18n::API_ERROR)?;
+        let item: K = cluster
+            .requests
+            .track(format!("GET {}", kind.id), cluster.client.request(get))
+            .await
+            .map_err(|error| match error {
+                kube::Error::Api(status) if status.code == 404 => i18n::RESOURCE_GONE,
+                other => api_error(other),
+            })?;
+        return Ok(ResourceTable {
+            columns,
+            rows: vec![super::yaml::row(cluster, item, kind.namespaced, row)],
+            next: None,
+            buffered: Default::default(),
+        });
+    }
     let namespace = options.namespace.as_deref().filter(|_| kind.namespaced);
     if namespace.is_some_and(|ns| !super::valid_label(ns)) {
         return Err(i18n::API_ERROR);
@@ -205,10 +249,40 @@ impl Session for Cluster {
         Ok(names)
     }
 
+    async fn inspect(&self, query: &Inspection) -> Result<Report> {
+        match query {
+            Inspection::Events { namespace, uid } => {
+                super::overview::events(self, namespace.as_deref(), Some(uid))
+                    .await
+                    .map(Report::Events)
+            }
+            Inspection::Related {
+                source,
+                namespace,
+                name,
+                target,
+            } => storage::related(self, *source, namespace.as_deref(), name, *target)
+                .await
+                .map(|links| Report::Links(*target, links)),
+        }
+    }
+
     async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable> {
         let params = ListParams::default();
         match kind {
             NODES => {
+                const COLUMNS: &[(Text, FilterKind)] = &[
+                    NAME,
+                    (i18n::IP, FilterKind::Ip),
+                    (
+                        i18n::STATUS,
+                        FilterKind::Multi(&[i18n::READY, i18n::NOT_READY, i18n::UNKNOWN]),
+                    ),
+                    CREATED,
+                ];
+                if options.object.is_some() {
+                    return table(self, kind, options, COLUMNS, node_row).await;
+                }
                 let api = Api::<Node>::all(self.client.clone());
                 let mut nodes = self
                     .requests
@@ -220,15 +294,7 @@ impl Session for Cluster {
                 Ok(ResourceTable {
                     next: None,
                     buffered: Default::default(),
-                    columns: &[
-                        (i18n::NAME, FilterKind::Regex),
-                        (i18n::IP, FilterKind::Ip),
-                        (
-                            i18n::STATUS,
-                            FilterKind::Multi(&[i18n::READY, i18n::NOT_READY, i18n::UNKNOWN]),
-                        ),
-                        (i18n::CREATED, FilterKind::DateRange),
-                    ],
+                    columns: COLUMNS,
                     rows: nodes
                         .into_iter()
                         .map(|node| super::yaml::row(self, node, false, node_row))

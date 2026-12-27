@@ -101,7 +101,7 @@ impl Opsman {
         let selected = self
             .tabs
             .active()
-            .is_some_and(|s| s.index == index && s.kind == kind);
+            .is_some_and(|s| s.index == index && s.kind == kind && s.object.is_none());
         row(colors, (kind.id, index), lang.get(kind.label).to_owned())
             .aria_selected(selected)
             .flex_1()

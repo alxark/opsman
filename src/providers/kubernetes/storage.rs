@@ -1,9 +1,14 @@
+mod related;
+pub(super) use related::related;
+
 use std::collections::BTreeMap;
 
 use k8s_openapi::{
     api::{
         core::v1::{PersistentVolume, PersistentVolumeClaim},
-        storage::v1::{StorageClass, VolumeAttributesClass},
+        storage::v1::{
+            CSIDriver, StorageClass, VolumeAttachment, VolumeAttributesClass, VolumeError,
+        },
     },
     apimachinery::pkg::api::resource::Quantity,
 };
@@ -11,10 +16,12 @@ use kube::api::ObjectMeta;
 
 use super::{
     Cluster,
-    resources::{CREATED, NAME, NAMESPACE, table, timestamp, value},
+    resources::{CREATED, NAME, NAMESPACE, NODES, link, table, timestamp, value},
+    workloads::PODS,
 };
 use crate::core::{
-    Cell, FilterKind, ListOptions, ResourceFolder, ResourceKind, ResourceRow, ResourceTable, Result,
+    Cell, FilterKind, Inspection, ListOptions, ResourceAction, ResourceFolder, ResourceKind,
+    ResourceRow, ResourceTable, Result,
 };
 use crate::i18n::{self, Text};
 
@@ -38,13 +45,23 @@ pub(super) const ATTRIBUTES: ResourceKind = ResourceKind {
     label: i18n::ATTRIBUTES_CLASSES,
     namespaced: false,
 };
+pub(super) const ATTACHMENTS: ResourceKind = ResourceKind {
+    id: "volumeattachments",
+    label: i18n::ATTACHMENTS,
+    namespaced: false,
+};
+pub(super) const DRIVERS: ResourceKind = ResourceKind {
+    id: "csidrivers",
+    label: i18n::CSI_DRIVERS,
+    namespaced: false,
+};
 pub(super) const STORAGE: ResourceFolder = ResourceFolder {
     id: "storage",
     label: i18n::STORAGE,
-    kinds: &[PVC, PV, CLASSES],
+    kinds: &[PVC, PV, CLASSES, ATTACHMENTS, DRIVERS],
 };
 pub(super) const WITH_ATTRIBUTES: ResourceFolder = ResourceFolder {
-    kinds: &[PVC, PV, CLASSES, ATTRIBUTES],
+    kinds: &[PVC, PV, CLASSES, ATTRIBUTES, ATTACHMENTS, DRIVERS],
     ..STORAGE
 };
 
@@ -163,6 +180,42 @@ pub(super) async fn list(
             )
             .await
         }
+        ATTACHMENTS => {
+            table(
+                cluster,
+                kind,
+                options,
+                &[
+                    NAME,
+                    (i18n::VOLUME, FilterKind::Regex),
+                    (i18n::NODE, FilterKind::Regex),
+                    (i18n::ATTACHER, FilterKind::Regex),
+                    (i18n::ATTACHED, YES_NO),
+                    (i18n::ATTACH_ERROR, FilterKind::Regex),
+                    (i18n::DETACH_ERROR, FilterKind::Regex),
+                    CREATED,
+                ],
+                attachment,
+            )
+            .await
+        }
+        DRIVERS => {
+            table(
+                cluster,
+                kind,
+                options,
+                &[
+                    NAME,
+                    (i18n::ATTACH_REQUIRED, YES_NO),
+                    (i18n::POD_INFO, YES_NO),
+                    (i18n::STORAGE_CAPACITY, YES_NO),
+                    (i18n::LIFECYCLE_MODES, FilterKind::Regex),
+                    CREATED,
+                ],
+                driver,
+            )
+            .await
+        }
         _ => Err(i18n::UNKNOWN_KIND),
     }
 }
@@ -223,11 +276,39 @@ fn pairs(map: BTreeMap<String, String>) -> Cell {
 }
 
 fn row(
+    kind: ResourceKind,
     meta: ObjectMeta,
     fields: impl IntoIterator<Item = Cell>,
     mut details: Vec<(Text, Cell)>,
 ) -> ResourceRow {
+    let mut actions = Vec::new();
+    if let Some(uid) = meta.uid {
+        actions.push(ResourceAction::Inspect(Inspection::Events {
+            namespace: meta.namespace.clone(),
+            uid,
+        }));
+    }
+    let targets: &[ResourceKind] = match kind {
+        PVC => &[PODS],
+        PV => &[ATTACHMENTS],
+        CLASSES | ATTRIBUTES => &[PVC, PV],
+        DRIVERS => &[CLASSES, NODES, ATTACHMENTS],
+        _ => &[],
+    };
+    if let Some(name) = &meta.name {
+        for &target in targets {
+            actions.push(ResourceAction::Inspect(Inspection::Related {
+                source: kind,
+                namespace: meta.namespace.clone(),
+                name: name.clone(),
+                target,
+            }));
+        }
+    }
     let mut cells = vec![text(meta.name)];
+    if kind.namespaced {
+        cells.push(text(meta.namespace));
+    }
     cells.extend(fields);
     cells.push(timestamp(meta.creation_timestamp));
     if let Some(labels) = meta.labels {
@@ -245,7 +326,7 @@ fn row(
     ResourceRow {
         cells,
         details,
-        actions: Vec::new(),
+        actions,
         state: None,
     }
 }
@@ -253,18 +334,17 @@ fn row(
 fn claim(item: PersistentVolumeClaim) -> ResourceRow {
     let spec = item.spec.unwrap_or_default();
     let state = item.status.unwrap_or_default();
-    let mut meta = item.metadata;
+    let meta = item.metadata;
     let fields = [
-        text(meta.namespace.take()),
         status(&meta, state.phase),
         capacity(spec.resources.and_then(|r| r.requests)),
         capacity(state.capacity),
         match spec.storage_class_name {
             Some(name) if name.is_empty() => value("\"\"".into()),
-            name => text(name),
+            name => link(CLASSES, name),
         },
         modes(spec.access_modes),
-        text(spec.volume_name),
+        link(PV, spec.volume_name),
     ];
     let mut details = vec![
         (i18n::VOLUME_MODE, text(spec.volume_mode)),
@@ -279,11 +359,11 @@ fn claim(item: PersistentVolumeClaim) -> ResourceRow {
         ),
         (
             i18n::ATTRIBUTES_CLASS,
-            text(spec.volume_attributes_class_name),
+            link(ATTRIBUTES, spec.volume_attributes_class_name),
         ),
         (
             i18n::CURRENT_ATTRIBUTES,
-            text(state.current_volume_attributes_class_name),
+            link(ATTRIBUTES, state.current_volume_attributes_class_name),
         ),
     ];
     if let Some(change) = state.modify_volume_status {
@@ -316,7 +396,7 @@ fn claim(item: PersistentVolumeClaim) -> ResourceRow {
             )),
         ));
     }
-    row(meta, fields, details)
+    row(PVC, meta, fields, details)
 }
 
 fn volume(item: PersistentVolume) -> ResourceRow {
@@ -327,8 +407,9 @@ fn volume(item: PersistentVolume) -> ResourceRow {
         capacity(spec.capacity),
         modes(spec.access_modes),
         text(spec.persistent_volume_reclaim_policy),
-        text(spec.storage_class_name),
-        text(
+        link(CLASSES, spec.storage_class_name),
+        link(
+            PVC,
             spec.claim_ref
                 .and_then(|r| Some(format!("{}/{}", r.namespace?, r.name?))),
         ),
@@ -337,7 +418,7 @@ fn volume(item: PersistentVolume) -> ResourceRow {
         (i18n::VOLUME_MODE, text(spec.volume_mode)),
         (
             i18n::ATTRIBUTES_CLASS,
-            text(spec.volume_attributes_class_name),
+            link(ATTRIBUTES, spec.volume_attributes_class_name),
         ),
         (
             i18n::MOUNT_OPTIONS,
@@ -348,7 +429,7 @@ fn volume(item: PersistentVolume) -> ResourceRow {
     ];
     if let Some(csi) = spec.csi {
         details.extend([
-            (i18n::CSI_DRIVER, value(csi.driver)),
+            (i18n::CSI_DRIVER, link(DRIVERS, Some(csi.driver))),
             (i18n::VOLUME_HANDLE, value(csi.volume_handle)),
             (i18n::FS_TYPE, text(csi.fs_type)),
         ]);
@@ -387,7 +468,7 @@ fn volume(item: PersistentVolume) -> ResourceRow {
             ));
         }
     }
-    row(item.metadata, fields, details)
+    row(PV, item.metadata, fields, details)
 }
 
 pub(super) fn is_default(meta: &ObjectMeta) -> bool {
@@ -401,10 +482,13 @@ pub(super) fn is_default(meta: &ObjectMeta) -> bool {
     })
 }
 
+fn yes_no(flag: bool) -> Cell {
+    Cell::Label(if flag { i18n::YES } else { i18n::NO })
+}
+
 fn class(item: StorageClass) -> ResourceRow {
-    let yes_no = |flag| Cell::Label(if flag { i18n::YES } else { i18n::NO });
     let fields = [
-        value(item.provisioner),
+        link(DRIVERS, Some(item.provisioner)),
         yes_no(is_default(&item.metadata)),
         value(item.reclaim_policy.unwrap_or_else(|| "Delete".into())),
         value(
@@ -433,16 +517,94 @@ fn class(item: StorageClass) -> ResourceRow {
             ),
         ));
     }
-    row(item.metadata, fields, details)
+    row(CLASSES, item.metadata, fields, details)
 }
 
 fn attributes(item: VolumeAttributesClass) -> ResourceRow {
     row(
+        ATTRIBUTES,
         item.metadata,
         [
-            value(item.driver_name),
+            link(DRIVERS, Some(item.driver_name)),
             pairs(item.parameters.unwrap_or_default()),
         ],
         Vec::new(),
+    )
+}
+
+pub(super) fn attachment_state(item: &VolumeAttachment) -> Text {
+    match &item.status {
+        Some(s) if s.attach_error.is_some() || s.detach_error.is_some() => i18n::FAILED,
+        _ if item.metadata.deletion_timestamp.is_some() => i18n::TERMINATING,
+        Some(s) if s.attached => i18n::ATTACHED,
+        _ => i18n::PENDING,
+    }
+}
+
+fn attachment(item: VolumeAttachment) -> ResourceRow {
+    let status = item.status.unwrap_or_default();
+    let mut details = vec![(
+        i18n::ATTACH_METADATA,
+        pairs(status.attachment_metadata.unwrap_or_default()),
+    )];
+    let mut error = |e: Option<VolumeError>, label| {
+        let Some(e) = e else { return text(None) };
+        details.push((label, timestamp(e.time)));
+        let message = e.message.unwrap_or_default();
+        value(match e.error_code {
+            Some(code) => format!("[{code}] {message}"),
+            None => message,
+        })
+    };
+    let fields = [
+        link(PV, item.spec.source.persistent_volume_name),
+        link(NODES, Some(item.spec.node_name)),
+        link(DRIVERS, Some(item.spec.attacher)),
+        yes_no(status.attached),
+        error(status.attach_error, i18n::ATTACH_TIME),
+        error(status.detach_error, i18n::DETACH_TIME),
+    ];
+    row(ATTACHMENTS, item.metadata, fields, details)
+}
+
+fn driver(item: CSIDriver) -> ResourceRow {
+    let spec = item.spec;
+    let modes = spec
+        .volume_lifecycle_modes
+        .filter(|m| !m.is_empty())
+        .map_or_else(|| "Persistent".to_owned(), |m| m.join(", "));
+    let tokens = spec
+        .token_requests
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| match r.expiration_seconds {
+            Some(seconds) => format!("{} ({seconds}s)", r.audience),
+            None => r.audience,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    row(
+        DRIVERS,
+        item.metadata,
+        [
+            yes_no(spec.attach_required.unwrap_or(true)),
+            yes_no(spec.pod_info_on_mount.unwrap_or_default()),
+            yes_no(spec.storage_capacity.unwrap_or_default()),
+            value(modes),
+        ],
+        vec![
+            (
+                i18n::FS_GROUP_POLICY,
+                value(
+                    spec.fs_group_policy
+                        .unwrap_or_else(|| "ReadWriteOnceWithFSType".into()),
+                ),
+            ),
+            (i18n::TOKEN_REQUESTS, value(tokens)),
+            (
+                i18n::REPUBLISH,
+                yes_no(spec.requires_republish.unwrap_or_default()),
+            ),
+        ],
     )
 }

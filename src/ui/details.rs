@@ -1,3 +1,6 @@
+mod diagnostics;
+pub(super) use diagnostics::Diagnostics;
+
 use gpui::{Context, Div, Pixels, Role, Window, div, prelude::*, px};
 
 use super::{
@@ -7,7 +10,7 @@ use super::{
 };
 use crate::{
     config::Layout,
-    core::{LogChoice, ResourceAction, ResourceTable, combine_logs},
+    core::{Cell, LogChoice, ResourceAction, ResourceTable, combine_logs},
     i18n,
 };
 
@@ -25,6 +28,10 @@ pub(super) struct LogPicker {
 
 impl Opsman {
     pub(super) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.active().is_some_and(|tab| tab.object.is_some()) {
+            self.close_active_tab(window, cx);
+            return;
+        }
         if let Some(tab) = self.tabs.active_mut()
             && tab.row.is_some()
         {
@@ -175,6 +182,7 @@ impl Opsman {
             .iter()
             .enumerate()
             .map(|(position, action)| match action {
+                ResourceAction::Inspect(query) => self.inspect_button(position, query, lang, cx),
                 ResourceAction::Yaml { title, source } => {
                     let title = title.clone();
                     let source = source.clone();
@@ -257,23 +265,36 @@ impl Opsman {
                                     .children(actions),
                             )
                         })
-                        .child(div().grid().grid_cols(columns).children(fields.map(
-                            |(key, value)| {
-                                div()
-                                    .min_w_0()
-                                    .px_3()
-                                    .py_2()
-                                    .border_b_1()
-                                    .border_color(colors.row_border)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(colors.muted)
-                                            .child(lang.get(key)),
-                                    )
-                                    .child(div().child(value.display(lang).to_owned()))
-                            },
-                        ))),
+                        .children(self.diagnostic_panel(lang, cx))
+                        .child(
+                            div()
+                                .grid()
+                                .grid_cols(columns)
+                                .children(fields.enumerate().map(|(field, (key, value))| {
+                                    div()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(colors.row_border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(colors.muted)
+                                                .child(lang.get(key)),
+                                        )
+                                        .child(match value {
+                                            Cell::Link(kind, path) => self.object_link(
+                                                ("field-link", field),
+                                                *kind,
+                                                path,
+                                                lang,
+                                                cx,
+                                            ),
+                                            _ => div().child(value.display(lang).to_owned()),
+                                        })
+                                })),
+                        ),
                 ),
         )
     }

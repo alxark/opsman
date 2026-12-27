@@ -7,7 +7,8 @@ use kube::api::ObjectMeta;
 
 use super::{
     Cluster,
-    resources::{CREATED, NAME, NAMESPACE, table, timestamp, value},
+    resources::{CREATED, NAME, NAMESPACE, NODES, link, table, timestamp, value},
+    storage::PVC,
 };
 use crate::core::ListOptions;
 use crate::core::{
@@ -261,6 +262,23 @@ fn pod_row(pod: Pod, cluster: &Cluster) -> ResourceRow {
         .sum();
     let images = images(&spec);
     let actions = super::logs::actions(cluster, &pod.metadata, &spec);
+    let mut details = vec![
+        (i18n::IMAGES, images),
+        (i18n::STARTED, timestamp(status.start_time)),
+    ];
+    if let Some(ns) = &pod.metadata.namespace {
+        for claim in spec
+            .volumes
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.persistent_volume_claim)
+        {
+            details.push((
+                i18n::CLAIM,
+                link(PVC, Some(format!("{ns}/{}", claim.claim_name))),
+            ));
+        }
+    }
     let mut row = workload(
         pod.metadata,
         phase,
@@ -268,12 +286,9 @@ fn pod_row(pod: Pod, cluster: &Cluster) -> ResourceRow {
             Cell::Label(phase),
             Cell::Value(restarts.to_string()),
             value(status.pod_ip.unwrap_or_default()),
-            value(spec.node_name.unwrap_or_default()),
+            link(NODES, spec.node_name),
         ],
-        vec![
-            (i18n::IMAGES, images),
-            (i18n::STARTED, timestamp(status.start_time)),
-        ],
+        details,
     );
     row.actions = actions;
     row

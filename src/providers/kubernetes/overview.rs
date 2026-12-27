@@ -8,7 +8,7 @@ use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet, StatefulSet},
     batch::v1::{CronJob, Job, JobStatus},
     core::v1::{Event as KubeEvent, Node, PersistentVolume, PersistentVolumeClaim, Pod},
-    storage::v1::{StorageClass, VolumeAttributesClass},
+    storage::v1::{CSIDriver, StorageClass, VolumeAttachment, VolumeAttributesClass},
 };
 use kube::{
     Resource,
@@ -69,20 +69,30 @@ pub(super) async fn load(cluster: &Cluster, namespace: Option<&str>, updates: Se
             }
         },
         async {
-            let result = events(cluster, namespace).await;
+            let result = events(cluster, namespace, None).await;
             let _ = updates.send(Update::Events(result)).await;
         },
     );
 }
 
-async fn pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
+pub(super) async fn pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
     cluster: &Cluster,
     path: String,
     operation: &str,
+    add: impl FnMut(T),
+) -> Result<()> {
+    list_pages(cluster, path, operation, ListParams::default(), add).await
+}
+
+async fn list_pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
+    cluster: &Cluster,
+    path: String,
+    operation: &str,
+    params: ListParams,
     mut add: impl FnMut(T),
 ) -> Result<()> {
     let request = Request::new(path);
-    let mut params = ListParams::default().limit(500);
+    let mut params = params.limit(500);
     loop {
         let list = request.list(&params).map_err(|_| i18n::API_ERROR)?;
         let page: ObjectList<T> = cluster
@@ -161,13 +171,25 @@ pub(super) async fn counts(
             .await?;
             return Ok(totals);
         }
-        "volumeattributesclasses" => {
+        "volumeattachments" => {
             pages(
                 cluster,
-                VolumeAttributesClass::url_path(&(), None),
+                VolumeAttachment::url_path(&(), None),
                 &operation,
-                |_: serde::de::IgnoredAny| add(i18n::TOTAL),
+                |item: VolumeAttachment| add(storage::attachment_state(&item)),
             )
+            .await?;
+            return Ok(totals);
+        }
+        "volumeattributesclasses" | "csidrivers" => {
+            let path = if kind == storage::DRIVERS {
+                CSIDriver::url_path(&(), None)
+            } else {
+                VolumeAttributesClass::url_path(&(), None)
+            };
+            pages(cluster, path, &operation, |_: serde::de::IgnoredAny| {
+                add(i18n::TOTAL)
+            })
             .await?;
             return Ok(totals);
         }
@@ -223,6 +245,12 @@ fn event(cluster: &Cluster, item: KubeEvent) -> Event {
         (Some("storage.k8s.io/v1"), "VolumeAttributesClass") => {
             yaml::action::<VolumeAttributesClass>(cluster, name, ns, false)
         }
+        (Some("storage.k8s.io/v1"), "VolumeAttachment") => {
+            yaml::action::<VolumeAttachment>(cluster, name, ns, false)
+        }
+        (Some("storage.k8s.io/v1"), "CSIDriver") => {
+            yaml::action::<CSIDriver>(cluster, name, ns, false)
+        }
         (Some("apps/v1"), "Deployment") => yaml::action::<Deployment>(cluster, name, ns, true),
         (Some("apps/v1"), "ReplicaSet") => yaml::action::<ReplicaSet>(cluster, name, ns, true),
         (Some("apps/v1"), "StatefulSet") => yaml::action::<StatefulSet>(cluster, name, ns, true),
@@ -253,17 +281,31 @@ fn event(cluster: &Cluster, item: KubeEvent) -> Event {
     }
 }
 
-async fn events(cluster: &Cluster, namespace: Option<&str>) -> Result<Vec<Event>> {
+pub(super) async fn events(
+    cluster: &Cluster,
+    namespace: Option<&str>,
+    uid: Option<&str>,
+) -> Result<Vec<Event>> {
     if namespace.is_some_and(|ns| !super::valid_label(ns)) {
         return Err(i18n::API_ERROR);
     }
+    let mut params = ListParams::default();
+    if let Some(uid) = uid {
+        if uid.is_empty() || uid.contains([',', '=', '\\']) {
+            return Err(i18n::API_ERROR);
+        }
+        params = params.fields(&format!("involvedObject.uid={uid}"));
+    }
     let mut items = Vec::new();
-    pages(
+    list_pages(
         cluster,
         KubeEvent::url_path(&(), namespace),
         "LIST events",
-        |item| {
-            items.push(event(cluster, item));
+        params,
+        |item: KubeEvent| {
+            if uid.is_none() || item.involved_object.uid.as_deref() == uid {
+                items.push(event(cluster, item));
+            }
         },
     )
     .await?;

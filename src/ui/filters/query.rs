@@ -69,7 +69,7 @@ impl Query {
     pub fn matches(&self, cell: &Cell) -> bool {
         match (self, cell) {
             (Self::Any, _) => true,
-            (Self::Name(re), Cell::Value(name)) => re.is_match(name),
+            (Self::Name(re), Cell::Value(name) | Cell::Link(_, name)) => re.is_match(name),
             (Self::Network(network, prefix), Cell::Value(address)) => {
                 let common = match (network, address.parse::<IpAddr>()) {
                     (IpAddr::V4(a), Ok(IpAddr::V4(b))) => {
@@ -93,6 +93,18 @@ impl Query {
 mod tests {
     use super::*;
     use jiff::civil::date;
+
+    #[test]
+    fn resource_links_are_filtered_by_the_displayed_path() {
+        let kind = crate::core::ResourceKind {
+            id: "pods",
+            label: crate::i18n::PODS,
+            namespaced: true,
+        };
+        let cell = Cell::Link(kind, "dev/db".into());
+        assert!(Query::parse(FilterKind::Regex, "^dev/").matches(&cell));
+        assert!(!Query::parse(FilterKind::Regex, "^prod/").matches(&cell));
+    }
 
     #[test]
     fn ip_matches_exact_addresses_and_cidr_within_one_family() {

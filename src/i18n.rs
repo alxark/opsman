@@ -73,6 +73,7 @@ pub const HELP_BODY: Text = Text(
      Выберите ноду, чтобы открыть сведения. В меню «Вид → Компоновка» выберите вертикальную компоновку для панели справа или горизонтальную для панели снизу.\n\n\
      Выберите неймспейс рядом с именем кластера в заголовке вкладки или вернитесь к «Все неймспейсы». Выбор действует на обзор, события, Workloads и запросы томов (PVC). Тома и классы видны для всего кластера. Открытые логи и YAML остаются привязаны к исходному объекту.\n\n\
      Таблицы Workloads и хранилища загружаются по 100 объектов. Прокрутите список вниз, чтобы загрузить следующие. Сводки Pods и хранилища учитывают всю выборку независимо от фильтров столбцов. Нажмите на строку, чтобы увидеть подробности.\n\n\
+     В сведениях о хранилище выберите «События» или тип связанного ресурса. Ссылки ↗ открывают объект в отдельной вкладке без смены неймспейса. Связи классов хранения и драйверов показываются по всему кластеру.\n\n\
      Нажмите «YAML ↗» в сведениях о ресурсе, чтобы открыть его актуальное определение только для чтения. Выделите текст и нажмите ⌘C, чтобы скопировать его.\n\n\
      В карточке пода нажмите «Логи». Можно выбрать все контейнеры или отметить нужные. Вкладка показывает последние 100 строк каждого контейнера и новые сообщения. В общем потоке строки подписаны именем контейнера.\n\n\
      Счётчики логов учитывают все сообщения с начала загрузки. Регулярное выражение фильтрует строки в буфере (до 5000 строк или 4 МиБ) и новые сообщения. Включите «Переносить строки», чтобы видеть длинные сообщения по ширине вкладки.\n\n\
@@ -83,6 +84,7 @@ pub const HELP_BODY: Text = Text(
      Select a node to open its details. Under View → Layout, choose Vertical for a pane on the right or Horizontal for a pane below.\n\n\
      Choose a namespace next to the cluster name in the tab header, or switch back to All namespaces. This scopes the overview, events, workloads and persistent volume claims. Volumes and classes are cluster-wide. Open logs and YAML stay linked to their original objects.\n\n\
      Workloads and Storage load up to 100 items at a time. Scroll down to load the next page. Pods and Storage summaries cover all matching resources regardless of column filters. Select a row for details.\n\n\
+     In Storage details, choose Events or a related resource type. Links ↗ open a separate object tab without changing the namespace. Storage class and driver relationships span the cluster.\n\n\
      Choose YAML ↗ in resource details to view the current definition in a read-only tab. Select text and press ⌘C to copy it.\n\n\
      Choose Logs in pod details, then select specific containers or all containers. The tab follows each stream from its last 100 lines. Merged lines are prefixed with the container name.\n\n\
      Log totals count all messages since loading started. The regex filters buffered lines (up to 5,000 lines or 4 MiB) and incoming messages. Enable Wrap lines to fit long messages to the tab width.\n\n\
@@ -129,6 +131,7 @@ pub const WEEKDAYS: Text = Text("Пн Вт Ср Чт Пт Сб Вс", "Mo Tu We 
 pub const RESET: Text = Text("Сбросить", "Reset");
 pub const RESET_FILTERS: Text = Text("Сбросить фильтры", "Reset filters");
 pub const NO_MATCHES: Text = Text("Нет совпадений", "No matches");
+pub const SHOW_MORE: Text = Text("Показать ещё", "Show more");
 pub const NO_CONNECTIONS: Text = Text("Нет доступных подключений.", "No connections available.");
 pub const DISCOVERY_FAILED: Text = Text(
     "Не удалось загрузить подключения.",
@@ -224,6 +227,22 @@ pub const PVC: Text = Text("Запросы томов (PVC)", "Persistent Volume
 pub const PV: Text = Text("Постоянные тома (PV)", "Persistent Volumes");
 pub const STORAGE_CLASSES: Text = Text("Классы хранения", "Storage Classes");
 pub const ATTRIBUTES_CLASSES: Text = Text("Классы атрибутов томов", "Volume Attributes Classes");
+pub const ATTACHMENTS: Text = Text("Подключения томов", "Volume Attachments");
+pub const CSI_DRIVERS: Text = Text("Драйверы CSI", "CSI Drivers");
+pub const ATTACHER: Text = Text("Драйвер подключения", "Attacher");
+pub const ATTACHED: Text = Text("Подключено", "Attached");
+pub const ATTACH_ERROR: Text = Text("Ошибка подключения", "Attach error");
+pub const DETACH_ERROR: Text = Text("Ошибка отключения", "Detach error");
+pub const ATTACH_TIME: Text = Text("Время ошибки подключения", "Attach error time");
+pub const DETACH_TIME: Text = Text("Время ошибки отключения", "Detach error time");
+pub const ATTACH_METADATA: Text = Text("Метаданные подключения", "Attachment metadata");
+pub const ATTACH_REQUIRED: Text = Text("Требуется подключение", "Attach required");
+pub const POD_INFO: Text = Text("Передача данных пода", "Pod info on mount");
+pub const STORAGE_CAPACITY: Text = Text("Учёт ёмкости", "Storage capacity");
+pub const LIFECYCLE_MODES: Text = Text("Режимы жизненного цикла", "Volume lifecycle modes");
+pub const FS_GROUP_POLICY: Text = Text("Политика fsGroup", "FSGroup policy");
+pub const TOKEN_REQUESTS: Text = Text("Запросы токенов", "Token requests");
+pub const REPUBLISH: Text = Text("Требуется повторная публикация", "Requires republish");
 pub const BOUND: Text = Text("Привязано", "Bound");
 pub const LOST: Text = Text("Потеряно", "Lost");
 pub const RELEASED: Text = Text("Освобождено", "Released");

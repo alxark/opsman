@@ -58,6 +58,8 @@ pub(super) enum Summary {
 pub(super) struct Tab {
     pub index: usize,
     pub kind: ResourceKind,
+    pub object: Option<String>,
+    pub diagnostics: Option<super::details::Diagnostics>,
     pub table: Option<Result<ResourceTable>>,
     pub summary: Summary,
     pub row: Option<usize>,
@@ -75,17 +77,19 @@ impl Tab {
     pub fn select_row(&mut self, row: Option<usize>) {
         self.row = row;
         self.log_picker = None;
+        self.diagnostics = None;
     }
 
-    fn receive<T: Send + 'static>(
+    pub(super) fn receive<T: Send + 'static>(
         &self,
         request: tokio::task::JoinHandle<Result<T>>,
         cx: &mut Context<Opsman>,
         apply: impl FnOnce(&mut Tab, Result<T>, &mut Context<Opsman>) + 'static,
     ) -> TabRequest {
         let (index, kind) = (self.index, self.kind);
+        let object = self.object.clone();
         TabRequest::new(request, cx, move |this, result, cx| {
-            if let Some(position) = this.tabs.position(index, kind)
+            if let Some(position) = this.tabs.position(index, kind, object.as_deref())
                 && let Some(tab) = this.tabs.items[position].table_mut()
             {
                 apply(tab, result, cx);
@@ -94,7 +98,7 @@ impl Tab {
     }
 
     fn invalidate_namespace(&mut self, index: usize) {
-        if self.index == index && self.kind.namespaced {
+        if self.index == index && self.kind.namespaced && self.object.is_none() {
             self.reset_table();
         }
     }
@@ -145,7 +149,16 @@ impl Page {
     fn label(&self, lang: Language) -> (usize, String) {
         match self {
             Self::Overview { index, .. } => (*index, lang.get(i18n::OVERVIEW).to_owned()),
-            Self::Table(tab) => (tab.index, lang.get(tab.kind.label).to_owned()),
+            Self::Table(tab) => {
+                let kind = lang.get(tab.kind.label);
+                (
+                    tab.index,
+                    match &tab.object {
+                        Some(path) => format!("{kind} · {path}"),
+                        None => kind.to_owned(),
+                    },
+                )
+            }
             Self::Yaml { index, title, .. } => (*index, format!("YAML · {title}")),
             Self::Logs { index, title, .. } => {
                 (*index, format!("{} · {title}", lang.get(i18n::LOGS)))
@@ -204,9 +217,9 @@ impl Tabs {
         self.items.get_mut(self.active)?.table_mut()
     }
 
-    fn position(&self, index: usize, kind: ResourceKind) -> Option<usize> {
+    fn position(&self, index: usize, kind: ResourceKind, object: Option<&str>) -> Option<usize> {
         self.items.iter().position(
-            |page| matches!(page, Page::Table(tab) if tab.index == index && tab.kind == kind),
+            |page| matches!(page, Page::Table(tab) if tab.index == index && tab.kind == kind && tab.object.as_deref() == object),
         )
     }
 
@@ -221,7 +234,11 @@ impl Tabs {
     }
 
     fn open(&mut self, index: usize, kind: ResourceKind) -> bool {
-        if let Some(position) = self.position(index, kind) {
+        self.open_target(index, kind, None)
+    }
+
+    fn open_target(&mut self, index: usize, kind: ResourceKind, object: Option<String>) -> bool {
+        if let Some(position) = self.position(index, kind, object.as_deref()) {
             let refresh =
                 self.active == position && self.active().is_some_and(|tab| tab.table.is_some());
             self.activate(position);
@@ -230,6 +247,8 @@ impl Tabs {
         self.items.push(Page::Table(Box::new(Tab {
             index,
             kind,
+            object,
+            diagnostics: None,
             table: None,
             summary: Summary::VisibleRows,
             row: None,
@@ -362,6 +381,22 @@ impl Opsman {
         }
     }
 
+    pub(super) fn open_object(
+        &mut self,
+        kind: ResourceKind,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.active().map(|tab| tab.index) else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        self.tabs.open_target(index, kind, Some(path));
+        self.load_active_if_needed(cx);
+        cx.notify();
+    }
+
     pub(super) fn open_logs(
         &mut self,
         index: usize,
@@ -464,6 +499,12 @@ impl Opsman {
             }
             let Some(next) = &table.next else { return };
             next.clone()
+        } else if let Some(object) = tab.object.clone() {
+            tab.reset_table();
+            ListOptions {
+                object: Some(object),
+                ..Default::default()
+            }
         } else {
             tab.reset_table();
             let namespace = self.branches[index]
@@ -495,7 +536,8 @@ impl Opsman {
             if append {
                 tab.append_page(result);
             } else {
-                if let Ok(table) = &result
+                if tab.object.is_none()
+                    && let Ok(table) = &result
                     && tab.filters.columns != table.columns
                 {
                     tab.filters = Filters::new(table, cx);
@@ -522,14 +564,25 @@ impl Opsman {
         let tab = self.tabs.active();
         let refresh = lang.get(i18n::REFRESH);
         let colors = &self.colors;
+        let object = tab.and_then(|t| t.object.as_ref());
         let panel = match page {
             Page::Overview { index, .. } => div().id(("overview-panel", *index)),
-            Page::Table(tab) => div().id((tab.kind.id, tab.index)),
+            Page::Table(tab) => match object {
+                Some(path) => div().id(gpui::SharedString::from(format!(
+                    "object-{index}-{}-{path}",
+                    tab.kind.id
+                ))),
+                None => div().id((tab.kind.id, tab.index)),
+            },
             Page::Logs { .. } => div().id("log-panel"),
             Page::Yaml { .. } => div().id("yaml-panel"),
         }
         .role(Role::TabPanel)
-        .aria_label(format!("{connection} / {namespace} / {label}"))
+        .aria_label(if object.is_some() {
+            format!("{connection} / {label}")
+        } else {
+            format!("{connection} / {namespace} / {label}")
+        })
         .flex_1()
         .min_h_0()
         .min_w_0()
@@ -548,10 +601,13 @@ impl Opsman {
                     .text_color(colors.muted)
                     .child(connection.clone()),
             )
-            .when(matches!(branch.status, Status::Connected(_)), |bar| {
-                bar.child(div().text_color(colors.separator).child("/"))
-                    .child(self.namespace_select(index, lang, cx))
-            })
+            .when(
+                matches!(branch.status, Status::Connected(_)) && object.is_none(),
+                |bar| {
+                    bar.child(div().text_color(colors.separator).child("/"))
+                        .child(self.namespace_select(index, lang, cx))
+                },
+            )
             .child(div().text_color(colors.separator).child("/"))
             .child(
                 div()
@@ -655,7 +711,10 @@ impl Opsman {
                         .min_w_0()
                         .truncate()
                         .text_ellipsis_middle()
-                        .when(matches!(page, Page::Table(_)), |label| label.flex_none())
+                        .when(
+                            matches!(page, Page::Table(t) if t.object.is_none()),
+                            |label| label.flex_none(),
+                        )
                         .when(vertical, |label| label.text_color(colors.muted))
                         .child(kind),
                 )
@@ -717,6 +776,39 @@ mod tests {
         label: i18n::PODS,
         namespaced: true,
     };
+
+    #[test]
+    fn dropping_a_tab_request_aborts_the_pending_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let worker = runtime.spawn(async {});
+        let request = TabRequest {
+            worker: worker.abort_handle(),
+            _delivery: Task::ready(()),
+        };
+        drop(request);
+        assert!(runtime.block_on(worker).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn object_tabs_are_pinned_to_their_path_without_replacing_the_list() {
+        let mut tabs = Tabs::default();
+        tabs.open(0, PODS);
+        tabs.active_mut().unwrap().select_row(Some(8));
+        for (index, path) in [(0, "dev/db"), (0, "prod/db"), (1, "dev/db")] {
+            assert!(tabs.open_target(index, PODS, Some(path.into())));
+            let tab = tabs.active_mut().unwrap();
+            tab.table = Some(Err(i18n::FORBIDDEN));
+            tab.invalidate_namespace(index);
+            assert!(tab.table.is_some());
+        }
+        assert!(!tabs.open_target(0, PODS, Some("dev/db".into())));
+        assert_eq!(tabs.items.len(), 4);
+        assert_eq!(tabs.active, 1);
+        assert!(!tabs.open(0, PODS));
+        assert_eq!(tabs.active().unwrap().row, Some(8));
+    }
 
     #[test]
     fn switching_namespace_invalidates_only_scoped_tabs_of_that_connection() {
@@ -789,7 +881,7 @@ mod tests {
         assert!(tabs.open(0, NAMESPACES));
         assert!(!tabs.open(0, NAMESPACES));
         assert!(tabs.open(1, NAMESPACES));
-        let first = tabs.position(0, NAMESPACES).unwrap();
+        let first = tabs.position(0, NAMESPACES, None).unwrap();
         tabs.items[first].table_mut().unwrap().table = Some(Err(i18n::FORBIDDEN));
         assert!(tabs.active().unwrap().table.is_none());
         assert!(tabs.open(0, NODES));
