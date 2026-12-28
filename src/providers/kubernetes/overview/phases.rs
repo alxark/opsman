@@ -1,5 +1,8 @@
 use http::{HeaderValue, header::ACCEPT};
-use k8s_openapi::{api::core::v1::Pod, serde_json::Value};
+use k8s_openapi::{
+    api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod},
+    serde_json::Value,
+};
 use kube::{
     Resource,
     api::ListParams,
@@ -7,7 +10,8 @@ use kube::{
 };
 use serde::Deserialize;
 
-use super::{Cluster, advance, api_error};
+use super::super::workloads::PODS;
+use super::{Cluster, ResourceKind, advance, api_error, storage};
 use crate::{
     core::Result,
     i18n::{self, Text},
@@ -20,7 +24,7 @@ struct Page {
     metadata: ListMeta,
     column_definitions: Option<Vec<Column>>,
     rows: Option<Vec<Row>>,
-    items: Option<Vec<PodSummary>>,
+    items: Option<Vec<Item>>,
 }
 
 #[derive(Deserialize)]
@@ -45,19 +49,28 @@ struct Condition {
 }
 
 #[derive(Deserialize)]
-struct PodSummary {
+struct Item {
     #[serde(default)]
-    status: PodStatus,
+    metadata: Metadata,
+    #[serde(default)]
+    status: Status,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct PodStatus {
+struct Metadata {
+    #[serde(rename = "deletionTimestamp")]
+    deleted: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Status {
     phase: String,
     conditions: Vec<Condition>,
 }
 
-fn json_state(status: &PodStatus) -> Text {
+fn pod_state(status: &Status) -> Text {
     let condition = |kind: &str| status.conditions.iter().find(|c| c.kind == kind);
     match status.phase.as_str() {
         "Running"
@@ -114,8 +127,19 @@ fn table_state(row: &Row, ready: usize, status: usize) -> Result<Text> {
     })
 }
 
-pub(super) async fn load(cluster: &Cluster, mut add: impl FnMut(Text)) -> Result<()> {
-    let request = Request::new(Pod::url_path(&(), None));
+pub(super) async fn load(
+    cluster: &Cluster,
+    kind: ResourceKind,
+    namespace: Option<&str>,
+    mut add: impl FnMut(Text),
+) -> Result<()> {
+    let request = Request::new(match kind {
+        PODS => Pod::url_path(&(), namespace),
+        storage::PVC => PersistentVolumeClaim::url_path(&(), namespace),
+        storage::PV => PersistentVolume::url_path(&(), None),
+        _ => return Err(i18n::UNKNOWN_KIND),
+    });
+    let operation = format!("LIST {}", kind.id);
     let mut params = ListParams::default().limit(500);
     let mut table = true;
     loop {
@@ -133,7 +157,7 @@ pub(super) async fn load(cluster: &Cluster, mut add: impl FnMut(Text)) -> Result
         }
         let page: Page = match cluster
             .requests
-            .track("LIST pods", cluster.client.request(list))
+            .track(&operation, cluster.client.request(list))
             .await
         {
             Err(kube::Error::Api(error)) if table && error.code == 406 => {
@@ -144,8 +168,14 @@ pub(super) async fn load(cluster: &Cluster, mut add: impl FnMut(Text)) -> Result
         };
         if let Some(items) = page.items {
             table = false;
-            for pod in items {
-                add(json_state(&pod.status));
+            for item in items {
+                add(if kind == PODS {
+                    pod_state(&item.status)
+                } else if item.metadata.deleted.is_some() {
+                    i18n::TERMINATING
+                } else {
+                    storage::phase(&item.status.phase)
+                });
             }
         } else if table {
             let columns = page.column_definitions.unwrap_or_default();
@@ -154,12 +184,28 @@ pub(super) async fn load(cluster: &Cluster, mut add: impl FnMut(Text)) -> Result
                     .iter()
                     .position(|c| c.name.eq_ignore_ascii_case(name))
             };
-            let (Some(ready), Some(status)) = (index("Ready"), index("Status")) else {
+            let Some(status) = index("Status") else {
                 table = false;
                 continue;
             };
-            for row in page.rows.unwrap_or_default() {
-                add(table_state(&row, ready, status)?);
+            let rows = page.rows.unwrap_or_default();
+            if kind == PODS {
+                let Some(ready) = index("Ready") else {
+                    table = false;
+                    continue;
+                };
+                for row in rows {
+                    add(table_state(&row, ready, status)?);
+                }
+            } else {
+                for row in rows {
+                    let phase = row
+                        .cells
+                        .get(status)
+                        .and_then(Value::as_str)
+                        .ok_or(i18n::API_ERROR)?;
+                    add(storage::phase(phase));
+                }
             }
         } else {
             return Err(i18n::API_ERROR);
@@ -235,7 +281,7 @@ mod tests {
                 let cluster =
                     Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
                 let mut states = Vec::new();
-                load(&cluster, |state| states.push(state)).await?;
+                load(&cluster, PODS, None, |state| states.push(state)).await?;
                 Ok(states)
             });
             let traffic = tracker.traffic()[&("kubernetes", "test".into())];

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use k8s_openapi::serde_json::Value;
 use kube::{Client, Resource, core::Request};
 
-use super::{Cluster, api_error, valid_component, valid_label};
+use super::{Cluster, api_error, resources::valid_object};
 use crate::core::{ConnectionRequests, ResourceAction, ResourceRow, Result, YamlSource};
 use crate::i18n;
 
@@ -57,11 +57,7 @@ pub(super) fn action<K: Resource<DynamicType = ()>>(
     namespace: Option<&str>,
     namespaced: bool,
 ) -> Option<ResourceAction> {
-    if name.len() > 253
-        || !name.split('.').all(valid_component)
-        || namespace.is_some() != namespaced
-        || !namespace.is_none_or(valid_label)
-    {
+    if !valid_object(name, namespace, namespaced) {
         return None;
     }
     let kind = K::kind(&());

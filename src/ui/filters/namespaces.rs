@@ -1,332 +1,238 @@
-use std::collections::BTreeSet;
-
-use gpui::{Context, Div, Entity, Window, anchored, deferred, div, point, prelude::*, px};
-
-use super::{
-    button, checkbox, filter_popup,
-    input::{Changed, Input},
-    query::Query,
+use gpui::{
+    Context, Div, Entity, KeyDownEvent, Role, Window, anchored, deferred, div, point, prelude::*,
+    px,
 };
-use crate::core::{FilterKind, Result, WORKLOAD_PAGE};
-use crate::i18n::{self, Language};
-use crate::ui::{Opsman, Palette, Status, tabs::Tab};
+
+use super::{Changed, Input, Query, button, filter_popup};
+use crate::{
+    core::FilterKind,
+    i18n::{self, Language, Text},
+    ui::{Opsman, Status, tabs::TabRequest},
+};
 
 pub(in crate::ui) struct Picker {
+    index: usize,
     input: Entity<Input>,
     search: Query,
-    choices: Option<Result<Vec<String>>>,
-    checked: BTreeSet<String>,
+    error: Option<Text>,
+    _request: Option<TabRequest>,
 }
 
-pub(in crate::ui) trait NamespaceFilter: Sized + 'static {
-    fn picker(&mut self) -> Option<&mut Picker>;
-    fn open_namespaces(&mut self, window: &mut Window, cx: &mut Context<Self>);
-    fn set_namespaces(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>);
-    fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>);
-}
+impl Opsman {
+    fn dismiss_namespaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.namespace_picker = None;
+        self.focus_tab(window, cx);
+        cx.notify();
+    }
 
-impl Picker {
-    pub fn new<T: NamespaceFilter>(
-        selected: &[String],
-        choices: Option<Result<Vec<String>>>,
-        window: &mut Window,
-        cx: &mut Context<T>,
-    ) -> Self {
+    fn open_namespaces(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let branch = &self.branches[index];
+        let Status::Connected(session) = &branch.status else {
+            return;
+        };
+        let request = branch.namespaces.is_none().then(|| {
+            let session = session.clone();
+            let worker = self
+                .runtime
+                .spawn(async move { session.namespaces().await });
+            TabRequest::new(worker, cx, move |this, result, _| match result {
+                Ok(names) => this.branches[index].namespaces = Some(names),
+                Err(error) => {
+                    if let Some(picker) = &mut this.tabs.namespace_picker {
+                        picker.error = Some(error);
+                    }
+                }
+            })
+        });
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.filters.dismiss();
+            tab.log_picker = None;
+        }
         let input = cx.new(|cx| Input::new(i18n::NAMESPACE, i18n::REGEX_HINT, cx));
         window.focus(&input.read(cx).focus.clone(), cx);
         cx.subscribe(&input, |this, input, _: &Changed, cx| {
-            if let Some(p) = this.picker()
-                && p.input == input
+            if let Some(picker) = &mut this.tabs.namespace_picker
+                && picker.input == input
             {
-                p.search = Query::parse(FilterKind::Regex, &input.read(cx).text);
+                picker.search = Query::parse(FilterKind::Regex, &input.read(cx).text);
                 cx.notify();
             }
         })
         .detach();
-        Self {
+        self.tabs.namespace_picker = Some(Picker {
+            index,
             input,
             search: Query::Any,
-            choices,
-            checked: selected.iter().cloned().collect(),
-        }
-    }
-
-    pub fn selection(self) -> Vec<String> {
-        self.checked.into_iter().collect()
-    }
-}
-
-impl NamespaceFilter for Opsman {
-    fn picker(&mut self) -> Option<&mut Picker> {
-        self.tabs.active_mut()?.filters.picker.as_mut()
-    }
-
-    fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.active_mut() {
-            tab.filters.picker = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        }
-    }
-
-    fn open_namespaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.active_mut() else {
-            return;
-        };
-        let Status::Connected(session) = &self.branches[tab.index].status else {
-            return;
-        };
-        let picker = Picker::new(&tab.options.namespaces, None, window, cx);
-        let input = picker.input.clone();
-        tab.filters.dismiss();
-        tab.filters.picker = Some(picker);
-        let session = session.clone();
-        let request = self
-            .runtime
-            .spawn(async move { session.namespaces().await });
-        cx.spawn(async move |this, cx| {
-            let result = request.await.unwrap_or(Err(i18n::LIST_FAILED));
-            let _ = this.update(cx, |this, cx| {
-                if let Some(p) = this.picker()
-                    && p.input == input
-                {
-                    p.choices = Some(result);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+            error: None,
+            _request: request,
+        });
         cx.notify();
     }
 
-    fn set_namespaces(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.active_mut() else {
-            return;
-        };
-        let picker = tab.filters.picker.take();
-        let selected = if reset {
-            Vec::new()
-        } else if let Some(picker) = picker {
-            picker.selection()
-        } else {
-            return;
-        };
-        window.focus(&self.focus, cx);
-        if tab.options.namespaces == selected {
-            cx.notify();
-            return;
-        }
-        tab.options.namespaces = selected;
-        tab.options.limit = WORKLOAD_PAGE;
-        self.refresh_tab(cx);
-    }
-}
-
-pub(in crate::ui) fn namespace_filter<T: NamespaceFilter>(
-    selected: &[String],
-    picker: Option<&Picker>,
-    colors: &Palette,
-    lang: Language,
-    cx: &mut Context<T>,
-) -> Div {
-    let summary = if selected.is_empty() {
-        lang.get(i18n::ALL).to_owned()
-    } else {
-        selected.join(", ")
-    };
-    let title = format!("{}: {summary}", lang.get(i18n::NAMESPACE));
-    let open = picker.is_some();
-    let trigger = button("namespace-filter", colors, title.clone())
-        .aria_expanded(open)
-        .w(px(224.))
+    pub(in crate::ui) fn namespace_select(
+        &self,
+        index: usize,
+        lang: Language,
+        cx: &Context<Self>,
+    ) -> Div {
+        let branch = &self.branches[index];
+        let colors = &self.colors;
+        let label = branch
+            .subtype
+            .as_deref()
+            .unwrap_or(lang.get(i18n::ALL_NAMESPACES));
+        let picker = self
+            .tabs
+            .namespace_picker
+            .as_ref()
+            .filter(|p| p.index == index);
+        let trigger = button(
+            "namespace-select",
+            colors,
+            format!("{}: {label}", lang.get(i18n::NAMESPACE)),
+        )
+        .aria_expanded(picker.is_some())
+        .h(px(28.))
         .min_w_0()
-        .h(px(30.))
-        .gap_1()
+        .max_w(px(210.))
+        .gap_2()
         .px_2()
-        .justify_between()
         .bg(colors.background)
         .border_1()
         .border_color(colors.border)
-        .child(div().min_w_0().truncate().child(title))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_ellipsis_middle()
+                .child(label.to_owned()),
+        )
         .child("▾")
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if !open {
-                this.open_namespaces(window, cx);
-            }
-        }));
-    let mut bar =
+        .when(picker.is_none(), |trigger| {
+            trigger.on_click(
+                cx.listener(move |this, _, window, cx| this.open_namespaces(index, window, cx)),
+            )
+        });
         div()
+            .relative()
             .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .bg(colors.panel)
-            .child(div().relative().min_w_0().child(trigger).when_some(
-                picker,
-                |anchor, picker| {
-                    anchor.child(
-                        deferred(
-                            anchored()
-                                .snap_to_window_with_margin(px(6.))
-                                .offset(point(px(0.), px(32.)))
-                                .child(namespace_popup(picker, colors, lang, cx)),
-                        )
-                        .priority(1),
+            .min_w_0()
+            .child(trigger)
+            .when_some(picker, |anchor, picker| {
+                anchor.child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(6.))
+                            .offset(point(px(0.), px(32.)))
+                            .child(self.namespace_popup(picker, lang, cx)),
                     )
-                },
-            ));
-    if !selected.is_empty() {
-        bar = bar.child(
-            button("reset-namespaces", colors, lang.get(i18n::RESET))
-                .px_2()
-                .h(px(28.))
-                .text_color(colors.accent)
-                .child(lang.get(i18n::RESET))
-                .on_click(cx.listener(|this, _, window, cx| this.set_namespaces(true, window, cx))),
-        );
+                    .priority(1),
+                )
+            })
     }
-    bar
-}
 
-impl Opsman {
-    pub(in crate::ui) fn namespace_bar(
+    fn namespace_popup(
         &self,
-        tab: &Tab,
+        picker: &Picker,
         lang: Language,
-        cx: &mut Context<Self>,
-    ) -> Div {
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let colors = &self.colors;
-        let mut bar = namespace_filter(
-            &tab.options.namespaces,
-            tab.filters.picker.as_ref(),
-            colors,
-            lang,
-            cx,
-        );
-        if let Some(Ok(table)) = &tab.table
-            && table.has_more
-        {
-            let more = format!("{} (+{WORKLOAD_PAGE})", lang.get(i18n::SHOW_MORE));
-            bar = bar
+        let index = picker.index;
+        let branch = &self.branches[index];
+        let option = |i, name: Option<&str>| {
+            let selected = name == branch.subtype.as_deref();
+            let label = name.unwrap_or(lang.get(i18n::ALL_NAMESPACES)).to_owned();
+            let namespace = name.map(str::to_owned);
+            button(("namespace", i), colors, label.clone())
+                .role(Role::ListBoxOption)
+                .aria_selected(selected)
+                .justify_start()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .when(selected, |b| {
+                    b.bg(colors.selection).text_color(colors.selected_text)
+                })
                 .child(
                     div()
-                        .text_color(colors.muted)
-                        .child(lang.get(i18n::PARTIAL_LIST)),
+                        .w(px(14.))
+                        .flex_none()
+                        .child(if selected { "✓" } else { "" }),
                 )
                 .child(
-                    button("more-workloads", colors, more.clone())
-                        .px_2()
-                        .h(px(28.))
-                        .text_color(colors.accent)
-                        .child(more)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(tab) = this.tabs.active_mut() {
-                                tab.options.limit = tab.options.limit.saturating_add(WORKLOAD_PAGE);
-                                window.focus(&this.focus, cx);
-                                this.refresh_tab(cx);
-                            }
-                        })),
-                );
-        }
-        bar
-    }
-}
-
-fn namespace_popup<T: NamespaceFilter>(
-    picker: &Picker,
-    colors: &Palette,
-    lang: Language,
-    cx: &mut Context<T>,
-) -> gpui::Stateful<Div> {
-    let mut list = div()
-        .id("namespace-options")
-        .max_h(px(180.))
-        .overflow_y_scroll();
-    match (&picker.search, &picker.choices) {
-        (Query::Invalid(error), _) | (_, Some(Err(error))) => {
-            list = list.child(div().p_2().text_color(colors.error).child(lang.get(*error)));
-        }
-        (_, None) => list = list.child(lang.get(i18n::LOADING)),
-        (_, Some(Ok(names))) => {
-            let mut found = false;
-            for (i, name) in names
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| picker.search.matches_text(n))
-            {
-                found = true;
-                let checked = picker.checked.contains(name);
-                let name = name.clone();
-                list = list.child(
-                    checkbox(("namespace", i), colors, name.clone(), checked)
-                        .px_1()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(p) = this.picker() {
-                                if !p.checked.remove(&name) {
-                                    p.checked.insert(name.clone());
-                                }
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            if !found {
-                list = list.child(div().p_2().child(lang.get(i18n::NO_MATCHES)));
-            }
-        }
-    }
-    filter_popup("namespace-popup", colors)
-        .w(px(280.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-            this.dismiss_picker(window, cx);
-        }))
-        .child(
-            div()
-                .h(px(30.))
-                .border_1()
-                .border_color(colors.border)
-                .rounded_md()
-                .child(picker.input.clone()),
-        )
-        .child(list)
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(
-                    button("clear-namespace", colors, lang.get(i18n::RESET))
-                        .px_2()
-                        .h(px(28.))
-                        .child(lang.get(i18n::RESET))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.set_namespaces(true, window, cx)
-                            }),
-                        ),
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .child(label),
                 )
-                .child(
-                    button("apply-namespace", colors, lang.get(i18n::APPLY))
-                        .px_2()
-                        .h(px(28.))
-                        .text_color(colors.accent)
-                        .child(lang.get(i18n::APPLY))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_namespaces(false, window, cx)
-                        })),
-                ),
-        )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dismiss_namespaces(window, cx);
+                    this.select_namespace(index, namespace.clone(), cx);
+                }))
+        };
+        let mut list = div()
+            .id("namespace-options")
+            .role(Role::ListBox)
+            .aria_label(lang.get(i18n::NAMESPACE))
+            .max_h(px(210.))
+            .overflow_y_scroll()
+            .child(option(0, None));
+        match (&picker.search, picker.error, &branch.namespaces) {
+            (Query::Invalid(error), _, _) => {
+                list = list.child(div().p_2().text_color(colors.error).child(lang.get(*error)))
+            }
+            (_, Some(error), _) => {
+                list = list.child(div().p_2().text_color(colors.error).child(lang.get(error)))
+            }
+            (_, _, None) => list = list.child(div().p_2().child(lang.get(i18n::LOADING))),
+            (_, _, Some(names)) => {
+                let mut found = false;
+                for (i, name) in names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| picker.search.matches_text(n))
+                {
+                    found = true;
+                    list = list.child(option(i + 1, Some(name)));
+                }
+                if !found {
+                    list = list.child(div().p_2().child(lang.get(i18n::NO_MATCHES)));
+                }
+            }
+        }
+        filter_popup("namespace-popup", colors)
+            .w(px(280.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .font_weight(gpui::FontWeight::NORMAL)
+            .on_mouse_down_out(
+                cx.listener(|this, _, window, cx| this.dismiss_namespaces(window, cx)),
+            )
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "down" => window.focus_next(cx),
+                    "up" => window.focus_prev(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .h(px(30.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(picker.input.clone()),
+            )
+            .child(list)
+    }
 }
 
 #[test]
 fn namespace_search_matches_regex_and_rejects_bad_patterns() {
-    let search = Query::parse(FilterKind::Regex, "^(dev|prod)-[0-9]+$");
+    let search = Query::parse(FilterKind::Regex, r"^prod-\d+$");
     assert!(search.matches_text("prod-12"));
     assert!(!search.matches_text("prod-web"));
     assert!(!Query::parse(FilterKind::Regex, "[").matches_text("prod-12"));

@@ -1,5 +1,6 @@
 mod metrics;
-mod pods;
+mod phases;
+mod volumes;
 
 use std::cmp::Reverse;
 
@@ -7,7 +8,8 @@ use futures_util::{StreamExt, join, stream::FuturesUnordered};
 use k8s_openapi::api::{
     apps::v1::{Deployment, ReplicaSet, StatefulSet},
     batch::v1::{CronJob, Job, JobStatus},
-    core::v1::{Event as KubeEvent, Node, Pod},
+    core::v1::{Event as KubeEvent, Node, PersistentVolume, PersistentVolumeClaim, Pod},
+    storage::v1::{CSIDriver, StorageClass, VolumeAttachment, VolumeAttributesClass},
 };
 use kube::{
     Resource,
@@ -20,16 +22,25 @@ use tokio::sync::mpsc::Sender;
 use super::{
     Cluster, api_error,
     resources::NODES,
+    storage,
     workloads::{WORKLOADS, job_state, replica_state},
     yaml,
 };
 use crate::core::{
     ResourceKind, Result, Session,
-    overview::{Event, Update},
+    overview::{Event, Overview, Update, add_state},
 };
 use crate::i18n::{self, Text};
 
-pub(super) async fn load(cluster: &Cluster, updates: Sender<Update>) {
+pub(super) async fn load(
+    cluster: &Cluster,
+    page: Overview,
+    namespace: Option<&str>,
+    updates: Sender<Update>,
+) {
+    if page == Overview::Storage {
+        return volumes::load(cluster, namespace, &updates).await;
+    }
     let url = &cluster.log_config.cluster_url;
     let endpoint = url
         .authority()
@@ -53,7 +64,9 @@ pub(super) async fn load(cluster: &Cluster, updates: Sender<Update>) {
         async {
             let mut pending = FuturesUnordered::new();
             for &kind in WORKLOADS.kinds {
-                pending.push(async move { Update::Workload(kind, counts(cluster, kind).await) });
+                pending.push(async move {
+                    Update::Workload(kind, counts(cluster, kind, namespace).await)
+                });
                 if pending.len() == 3
                     && let Some(result) = pending.next().await
                 {
@@ -65,20 +78,30 @@ pub(super) async fn load(cluster: &Cluster, updates: Sender<Update>) {
             }
         },
         async {
-            let result = events(cluster).await;
+            let result = events(cluster, namespace, EventScope::All).await;
             let _ = updates.send(Update::Events(result)).await;
         },
     );
 }
 
-async fn pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
+pub(super) async fn pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
     cluster: &Cluster,
     path: String,
     operation: &str,
+    add: impl FnMut(T),
+) -> Result<()> {
+    list_pages(cluster, path, operation, ListParams::default(), add).await
+}
+
+async fn list_pages<T: DeserializeOwned + Clone + std::fmt::Debug>(
+    cluster: &Cluster,
+    path: String,
+    operation: &str,
+    params: ListParams,
     mut add: impl FnMut(T),
 ) -> Result<()> {
     let request = Request::new(path);
-    let mut params = ListParams::default().limit(500);
+    let mut params = params.limit(500);
     loop {
         let list = request.list(&params).map_err(|_| i18n::API_ERROR)?;
         let page: ObjectList<T> = cluster
@@ -125,25 +148,64 @@ struct Status {
     ready_replicas: i32,
 }
 
-async fn counts(cluster: &Cluster, kind: ResourceKind) -> Result<Vec<(Text, usize)>> {
+pub(super) async fn counts(
+    cluster: &Cluster,
+    kind: ResourceKind,
+    namespace: Option<&str>,
+) -> Result<Vec<(Text, usize)>> {
+    if namespace.is_some_and(|ns| !super::valid_label(ns)) {
+        return Err(i18n::API_ERROR);
+    }
     let mut totals = Vec::new();
-    let mut add = |state: Text| {
-        if let Some((_, n)) = totals.iter_mut().find(|(s, _)| *s == state) {
-            *n += 1;
-        } else {
-            totals.push((state, 1));
-        }
-    };
+    let mut add = |state| add_state(&mut totals, state);
     let operation = format!("LIST {}", kind.id);
     let path = match kind.id {
-        "pods" => {
-            pods::load(cluster, add).await?;
+        "pods" | "persistentvolumeclaims" | "persistentvolumes" => {
+            phases::load(cluster, kind, namespace, add).await?;
             return Ok(totals);
         }
-        "deployments" => Deployment::url_path(&(), None),
-        "replicasets" => ReplicaSet::url_path(&(), None),
-        "statefulsets" => StatefulSet::url_path(&(), None),
-        "cronjobs" => CronJob::url_path(&(), None),
+        "storageclasses" => {
+            pages(
+                cluster,
+                StorageClass::url_path(&(), None),
+                &operation,
+                |class: StorageClass| {
+                    add(if storage::is_default(&class.metadata) {
+                        i18n::DEFAULT_CLASS
+                    } else {
+                        i18n::OTHER_CLASSES
+                    });
+                },
+            )
+            .await?;
+            return Ok(totals);
+        }
+        "volumeattachments" => {
+            pages(
+                cluster,
+                VolumeAttachment::url_path(&(), None),
+                &operation,
+                |item: VolumeAttachment| add(storage::attachment_state(&item)),
+            )
+            .await?;
+            return Ok(totals);
+        }
+        "volumeattributesclasses" | "csidrivers" => {
+            let path = if kind == storage::DRIVERS {
+                CSIDriver::url_path(&(), None)
+            } else {
+                VolumeAttributesClass::url_path(&(), None)
+            };
+            pages(cluster, path, &operation, |_: serde::de::IgnoredAny| {
+                add(i18n::TOTAL)
+            })
+            .await?;
+            return Ok(totals);
+        }
+        "deployments" => Deployment::url_path(&(), namespace),
+        "replicasets" => ReplicaSet::url_path(&(), namespace),
+        "statefulsets" => StatefulSet::url_path(&(), namespace),
+        "cronjobs" => CronJob::url_path(&(), namespace),
         "jobs" => {
             #[derive(Clone, Debug, Deserialize)]
             struct JobSummary {
@@ -152,7 +214,7 @@ async fn counts(cluster: &Cluster, kind: ResourceKind) -> Result<Vec<(Text, usiz
             }
             pages(
                 cluster,
-                Job::url_path(&(), None),
+                Job::url_path(&(), namespace),
                 &operation,
                 |job: JobSummary| add(job_state(&job.status)),
             )
@@ -180,6 +242,24 @@ fn event(cluster: &Cluster, item: KubeEvent) -> Event {
     let action = match (object.api_version.as_deref(), kind) {
         (Some("v1"), "Node") => yaml::action::<Node>(cluster, name, ns, false),
         (Some("v1"), "Pod") => yaml::action::<Pod>(cluster, name, ns, true),
+        (Some("v1"), "PersistentVolumeClaim") => {
+            yaml::action::<PersistentVolumeClaim>(cluster, name, ns, true)
+        }
+        (Some("v1"), "PersistentVolume") => {
+            yaml::action::<PersistentVolume>(cluster, name, ns, false)
+        }
+        (Some("storage.k8s.io/v1"), "StorageClass") => {
+            yaml::action::<StorageClass>(cluster, name, ns, false)
+        }
+        (Some("storage.k8s.io/v1"), "VolumeAttributesClass") => {
+            yaml::action::<VolumeAttributesClass>(cluster, name, ns, false)
+        }
+        (Some("storage.k8s.io/v1"), "VolumeAttachment") => {
+            yaml::action::<VolumeAttachment>(cluster, name, ns, false)
+        }
+        (Some("storage.k8s.io/v1"), "CSIDriver") => {
+            yaml::action::<CSIDriver>(cluster, name, ns, false)
+        }
         (Some("apps/v1"), "Deployment") => yaml::action::<Deployment>(cluster, name, ns, true),
         (Some("apps/v1"), "ReplicaSet") => yaml::action::<ReplicaSet>(cluster, name, ns, true),
         (Some("apps/v1"), "StatefulSet") => yaml::action::<StatefulSet>(cluster, name, ns, true),
@@ -210,14 +290,67 @@ fn event(cluster: &Cluster, item: KubeEvent) -> Event {
     }
 }
 
-async fn events(cluster: &Cluster) -> Result<Vec<Event>> {
+pub(super) enum EventScope<'a> {
+    All,
+    Object(&'a str),
+    Storage,
+}
+
+pub(super) async fn events(
+    cluster: &Cluster,
+    namespace: Option<&str>,
+    scope: EventScope<'_>,
+) -> Result<Vec<Event>> {
+    if namespace.is_some_and(|ns| !super::valid_label(ns)) {
+        return Err(i18n::API_ERROR);
+    }
+    let mut params = ListParams::default();
+    if let EventScope::Object(uid) = scope {
+        if uid.is_empty() || uid.contains([',', '=', '\\']) {
+            return Err(i18n::API_ERROR);
+        }
+        params = params.fields(&format!("involvedObject.uid={uid}"));
+    }
     let mut items = Vec::new();
-    pages(
+    list_pages(
         cluster,
-        KubeEvent::url_path(&(), None),
+        KubeEvent::url_path(&(), namespace),
         "LIST events",
-        |item| {
-            items.push(event(cluster, item));
+        params,
+        |item: KubeEvent| {
+            let object = &item.involved_object;
+            let include = match scope {
+                EventScope::All => true,
+                EventScope::Object(uid) => object.uid.as_deref() == Some(uid),
+                EventScope::Storage => {
+                    matches!(
+                        object.kind.as_deref(),
+                        Some(
+                            "PersistentVolumeClaim"
+                                | "PersistentVolume"
+                                | "StorageClass"
+                                | "VolumeAttributesClass"
+                                | "VolumeAttachment"
+                                | "CSIDriver"
+                                | "CSINode"
+                        )
+                    ) || (object.kind.as_deref() == Some("Pod")
+                        && matches!(
+                            item.reason.as_deref(),
+                            Some(
+                                "FailedMount"
+                                    | "FailedAttachVolume"
+                                    | "FailedMapVolume"
+                                    | "FailedUnmount"
+                                    | "FailedUnmapVolume"
+                                    | "SuccessfulAttachVolume"
+                            )
+                        ))
+                }
+            };
+            if include {
+                items.push(event(cluster, item));
+            }
         },
     )
     .await?;

@@ -16,6 +16,7 @@ pub(in crate::ui) enum Query {
     Network(IpAddr, u8),
     Choices(Vec<Text>),
     Dates(Date, Date),
+    Before(jiff::civil::DateTime),
     Invalid(Text),
 }
 
@@ -69,7 +70,7 @@ impl Query {
     pub fn matches(&self, cell: &Cell) -> bool {
         match (self, cell) {
             (Self::Any, _) => true,
-            (Self::Name(re), Cell::Value(name)) => re.is_match(name),
+            (Self::Name(re), Cell::Value(name) | Cell::Link(_, name)) => re.is_match(name),
             (Self::Network(network, prefix), Cell::Value(address)) => {
                 let common = match (network, address.parse::<IpAddr>()) {
                     (IpAddr::V4(a), Ok(IpAddr::V4(b))) => {
@@ -83,7 +84,10 @@ impl Query {
                 common >= u32::from(*prefix)
             }
             (Self::Choices(choices), Cell::Label(label)) => choices.contains(label),
-            (Self::Dates(start, end), Cell::DateTime { utc, .. }) => start <= utc && utc <= end,
+            (Self::Dates(start, end), Cell::DateTime { utc, .. }) => {
+                (*start..=*end).contains(&utc.date())
+            }
+            (Self::Before(cutoff), Cell::DateTime { utc, .. }) => utc < cutoff,
             _ => false,
         }
     }
@@ -93,6 +97,18 @@ impl Query {
 mod tests {
     use super::*;
     use jiff::civil::date;
+
+    #[test]
+    fn resource_links_are_filtered_by_the_displayed_path() {
+        let kind = crate::core::ResourceKind {
+            id: "pods",
+            label: crate::i18n::PODS,
+            namespaced: true,
+        };
+        let cell = Cell::Link(kind, "dev/db".into());
+        assert!(Query::parse(FilterKind::Regex, "^dev/").matches(&cell));
+        assert!(!Query::parse(FilterKind::Regex, "^prod/").matches(&cell));
+    }
 
     #[test]
     fn ip_matches_exact_addresses_and_cidr_within_one_family() {
@@ -119,8 +135,8 @@ mod tests {
     #[test]
     fn dates_include_both_days_but_not_missing_dates() {
         let range = Query::Dates(date(2024, 2, 29), date(2024, 3, 1));
-        let day = |utc| Cell::DateTime {
-            utc,
+        let day = |utc: Date| Cell::DateTime {
+            utc: utc.at(23, 59, 59, 0),
             text: String::new(),
         };
         assert!(range.matches(&day(date(2024, 2, 29))));

@@ -40,7 +40,6 @@ impl StatusBar {
             .flex()
             .flex_none()
             .items_center()
-            .justify_end()
             .h(px(28.0))
             .px_4()
             .gap_4()
@@ -49,6 +48,11 @@ impl StatusBar {
             .bg(colors.panel)
             .text_xs()
             .text_color(colors.muted)
+            .child(
+                widget(colors, include_bytes!("../../../assets/icons/tag.svg"))
+                    .flex_1()
+                    .child(env!("CARGO_PKG_VERSION")),
+            )
             .child(self.requests.clone())
             .child(self.traffic.clone())
             .child(

@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use super::{Opsman, Palette, Status, header};
-use crate::core::ResourceKind;
+use crate::core::{ResourceKind, overview::Overview};
 use crate::i18n::{self, Language};
 
 const FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/folder.svg");
@@ -39,7 +39,7 @@ fn guide_dots(area: Size<Pixels>, last: bool) -> impl Iterator<Item = Point<Pixe
         .chain((1..columns).map(move |i| point(pitch * (i as f32 + 0.5), mid)))
 }
 
-fn tree_guide(colors: &Palette, last: bool) -> impl IntoElement {
+fn tree_guide(colors: &Palette, last: bool, continue_parent: bool) -> impl IntoElement {
     let color = colors.separator;
     canvas(
         |_, _, _| (),
@@ -47,6 +47,15 @@ fn tree_guide(colors: &Palette, last: bool) -> impl IntoElement {
             for center in guide_dots(bounds.size, last) {
                 let dot = Bounds::centered_at(bounds.origin + center, size(px(2.), px(2.)));
                 window.paint_quad(fill(dot, color).corner_radii(px(1.)));
+            }
+            if continue_parent {
+                for center in guide_dots(size(px(0.), bounds.size.height), false) {
+                    let dot = Bounds::centered_at(
+                        bounds.origin + center - point(px(26.), px(0.)),
+                        size(px(2.), px(2.)),
+                    );
+                    window.paint_quad(fill(dot, color).corner_radii(px(1.)));
+                }
             }
         },
     )
@@ -80,6 +89,24 @@ fn disclosure(colors: &Palette, expanded: bool) -> Div {
         .child(if expanded { "▾" } else { "▸" })
 }
 
+fn leaf(
+    colors: &Palette,
+    id: (&'static str, usize),
+    title: &'static str,
+    selected: bool,
+) -> Stateful<Div> {
+    row(colors, id, title.to_owned())
+        .aria_selected(selected)
+        .flex_1()
+        .min_w_0()
+        .when(selected, |row| {
+            row.bg(colors.selection).text_color(colors.selected_text)
+        })
+        .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
+        .child(folder_icon(colors))
+        .child(div().min_w_0().truncate().child(title))
+}
+
 impl Opsman {
     fn resource_row(
         &self,
@@ -92,20 +119,10 @@ impl Opsman {
         let selected = self
             .tabs
             .active()
-            .is_some_and(|s| s.index == index && s.kind == kind);
-        row(colors, (kind.id, index), lang.get(kind.label).to_owned())
-            .aria_selected(selected)
-            .flex_1()
-            .min_w_0()
-            .when(selected, |row| {
-                row.bg(colors.selection).text_color(colors.selected_text)
-            })
-            .when(!selected, |row| row.hover(|style| style.bg(colors.hover)))
-            .child(folder_icon(colors))
-            .child(div().min_w_0().truncate().child(lang.get(kind.label)))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.open_tab(index, kind, window, cx)),
-            )
+            .is_some_and(|s| s.index == index && s.kind == kind && s.object.is_none());
+        leaf(colors, (kind.id, index), lang.get(kind.label), selected).on_click(
+            cx.listener(move |this, _, window, cx| this.open_tab(index, kind, window, cx)),
+        )
     }
 
     pub(super) fn sidebar(
@@ -131,7 +148,7 @@ impl Opsman {
 
         for (index, branch) in self.branches.iter().enumerate() {
             let connection = &branch.connection;
-            let selected = self.tabs.overview_active(index);
+            let selected = self.tabs.overview_active(index, Overview::Cluster);
             let expanded = branch.expanded;
             let toggle = lang.get(if expanded {
                 i18n::COLLAPSE
@@ -162,7 +179,10 @@ impl Opsman {
                         row(
                             colors,
                             (connection.provider.id(), index),
-                            connection.name.clone(),
+                            match &branch.subtype {
+                                Some(namespace) => format!("{} [{namespace}]", connection.name),
+                                None => connection.name.clone(),
+                            },
                         )
                         .aria_level(1)
                         .aria_expanded(branch.expanded)
@@ -187,8 +207,23 @@ impl Opsman {
                                 .text_ellipsis_middle()
                                 .child(connection.name.clone()),
                         )
+                        .when_some(branch.subtype.as_deref(), |row, namespace| {
+                            row.child(
+                                div()
+                                    .italic()
+                                    .text_xs()
+                                    .ml_1()
+                                    .min_w_0()
+                                    .max_w(gpui::relative(0.5))
+                                    .truncate()
+                                    .text_ellipsis_middle()
+                                    .child(format!("[{namespace}]")),
+                            )
+                        })
                         .on_click(cx.listener(
-                            move |this, _, window, cx| this.open_overview(index, window, cx),
+                            move |this, _, window, cx| {
+                                this.open_overview(index, Overview::Cluster, window, cx)
+                            },
                         )),
                     ),
             );
@@ -219,7 +254,7 @@ impl Opsman {
                         tree = tree.child(
                             div()
                                 .flex()
-                                .child(tree_guide(colors, last))
+                                .child(tree_guide(colors, last, false))
                                 .child(self.resource_row(index, kind, lang, cx).aria_level(2)),
                         );
                     }
@@ -245,16 +280,43 @@ impl Opsman {
                         tree = tree.child(
                             div()
                                 .flex()
-                                .child(tree_guide(colors, position + 1 == folders.len()))
+                                .child(tree_guide(colors, position + 1 == folders.len(), false))
                                 .child(toggle),
                         );
                         if expanded {
+                            if let Some(page) = folder.overview {
+                                let overview = leaf(
+                                    colors,
+                                    ("storage-overview", index),
+                                    lang.get(i18n::OVERVIEW),
+                                    self.tabs.overview_active(index, page),
+                                )
+                                .aria_level(3)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_overview(index, page, window, cx)
+                                }));
+                                tree = tree.child(
+                                    div()
+                                        .flex()
+                                        .pl(px(26.))
+                                        .child(tree_guide(
+                                            colors,
+                                            false,
+                                            position + 1 < folders.len(),
+                                        ))
+                                        .child(overview),
+                                );
+                            }
                             for (i, &kind) in folder.kinds.iter().enumerate() {
                                 tree = tree.child(
                                     div()
                                         .flex()
                                         .pl(px(26.))
-                                        .child(tree_guide(colors, i + 1 == folder.kinds.len()))
+                                        .child(tree_guide(
+                                            colors,
+                                            i + 1 == folder.kinds.len(),
+                                            position + 1 < folders.len(),
+                                        ))
                                         .child(
                                             self.resource_row(index, kind, lang, cx).aria_level(3),
                                         ),

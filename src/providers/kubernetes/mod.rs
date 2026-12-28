@@ -1,6 +1,7 @@
 mod logs;
 mod overview;
 mod resources;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod workloads;
@@ -24,6 +25,7 @@ use crate::i18n::{self, Text};
 pub struct Kubernetes(Kubeconfig);
 struct Cluster {
     version: Option<String>,
+    volume_attributes_classes: bool,
     client: Client,
     requests: ConnectionRequests,
     log_config: Arc<Config>,
@@ -39,6 +41,7 @@ impl Cluster {
         config.disable_compression = true;
         Ok(Self {
             version: None,
+            volume_attributes_classes: false,
             client,
             requests,
             log_config: Arc::new(config),
@@ -123,6 +126,7 @@ impl Provider for Kubernetes {
             Err(kube::Error::Api(status)) if status.code == 403 => {}
             Err(error) => return Err(api_error(error)),
         }
+        cluster.volume_attributes_classes = storage::has_attributes_classes(&cluster).await;
         Ok(Arc::new(cluster))
     }
 }

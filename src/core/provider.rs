@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use async_trait::async_trait;
 
@@ -7,6 +7,7 @@ use crate::i18n::{Language, Text};
 
 // Only user-facing messages cross this boundary, never raw SDK errors or credentials.
 pub type Result<T> = std::result::Result<T, Text>;
+pub type SummaryRequest = futures_util::future::BoxFuture<'static, Result<Vec<(Text, usize)>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ResourceKind {
@@ -18,6 +19,7 @@ pub struct ResourceKind {
 pub struct ResourceFolder {
     pub id: &'static str,
     pub label: Text,
+    pub overview: Option<super::overview::Overview>,
     pub kinds: &'static [ResourceKind],
 }
 
@@ -33,7 +35,25 @@ pub enum FilterKind {
 pub struct ResourceTable {
     pub columns: &'static [(Text, FilterKind)],
     pub rows: Vec<ResourceRow>,
-    pub has_more: bool,
+    pub next: Option<ListOptions>,
+    pub buffered: VecDeque<ResourceRow>,
+}
+
+impl ResourceTable {
+    pub fn has_more(&self) -> bool {
+        self.next.is_some() || !self.buffered.is_empty()
+    }
+
+    pub fn reveal_buffered(&mut self, limit: u32) {
+        let count = self.buffered.len().min(limit as usize);
+        self.rows.extend(self.buffered.drain(..count));
+    }
+
+    pub fn append(&mut self, page: Self) {
+        self.rows.extend(page.rows);
+        self.buffered = page.buffered;
+        self.next = page.next;
+    }
 }
 
 pub struct ResourceRow {
@@ -54,7 +74,27 @@ pub trait YamlSource: Send + Sync {
     async fn load(&self) -> Result<String>;
 }
 
+#[derive(Clone)]
+pub enum Inspection {
+    Events {
+        namespace: Option<String>,
+        uid: String,
+    },
+    Related {
+        source: ResourceKind,
+        namespace: Option<String>,
+        name: String,
+        target: ResourceKind,
+    },
+}
+
+pub enum Report {
+    Events(Vec<super::overview::Event>),
+    Links(ResourceKind, Vec<String>),
+}
+
 pub enum ResourceAction {
+    Inspect(Inspection),
     Yaml {
         title: String,
         source: Arc<dyn YamlSource>,
@@ -70,14 +110,18 @@ pub const WORKLOAD_PAGE: u32 = 100;
 
 #[derive(Clone)]
 pub struct ListOptions {
-    pub namespaces: Vec<String>,
+    pub namespace: Option<String>,
+    pub object: Option<String>,
+    pub token: Option<String>,
     pub limit: u32,
 }
 
 impl Default for ListOptions {
     fn default() -> Self {
         Self {
-            namespaces: Vec::new(),
+            namespace: None,
+            object: None,
+            token: None,
             limit: WORKLOAD_PAGE,
         }
     }
@@ -85,9 +129,10 @@ impl Default for ListOptions {
 
 pub enum Cell {
     Value(String),
+    Link(ResourceKind, String),
     DateTime {
         text: String,
-        utc: jiff::civil::Date,
+        utc: jiff::civil::DateTime,
     },
     Label(Text),
 }
@@ -95,7 +140,7 @@ pub enum Cell {
 impl Cell {
     pub fn display(&self, language: Language) -> &str {
         match self {
-            Self::Value(value) | Self::DateTime { text: value, .. } => value,
+            Self::Value(value) | Self::Link(_, value) | Self::DateTime { text: value, .. } => value,
             Self::Label(label) => language.get(*label),
         }
     }
@@ -111,9 +156,20 @@ pub trait Provider: Send + Sync {
 
 #[async_trait]
 pub trait Session: Send + Sync {
-    async fn overview(&self, updates: tokio::sync::mpsc::Sender<super::overview::Update>);
+    async fn overview(
+        &self,
+        page: super::overview::Overview,
+        namespace: Option<&str>,
+        updates: tokio::sync::mpsc::Sender<super::overview::Update>,
+    );
+    fn summary(
+        self: Arc<Self>,
+        kind: ResourceKind,
+        namespace: Option<&str>,
+    ) -> Option<SummaryRequest>;
     fn resources(&self) -> &'static [ResourceKind];
     fn folders(&self) -> &'static [ResourceFolder];
     async fn namespaces(&self) -> Result<Vec<String>>;
     async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable>;
+    async fn inspect(&self, query: &Inspection) -> Result<Report>;
 }

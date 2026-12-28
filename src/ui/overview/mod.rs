@@ -1,17 +1,18 @@
 mod cards;
 mod events;
+mod storage;
 
 use gpui::{Context, Entity, ScrollHandle, Task, WeakEntity, Window, div, prelude::*};
 use tokio::{runtime::Handle, sync::mpsc, task::AbortHandle};
 
 use super::{
     Opsman, Palette, Settings, Status,
-    filters::{Changed, Input, Picker, Query},
+    filters::{Changed, Input, Query},
 };
 use crate::{
     core::{
         FilterKind, ResourceKind, Result,
-        overview::{Event, Nodes, Resources, Update},
+        overview::{Event, Nodes, Overview, Resources, Update},
     },
     i18n::{self, Text},
 };
@@ -32,10 +33,10 @@ pub(super) struct OverviewTab {
     namespaces: Option<Result<usize>>,
     usage: Option<Result<Resources>>,
     workloads: Vec<Workload>,
+    storage: Option<storage::Storage>,
     events: Option<Result<Vec<Event>>>,
     warnings_only: bool,
-    selected_namespaces: Vec<String>,
-    picker: Option<Picker>,
+    pub(super) stale: bool,
     filter: Entity<Input>,
     query: Query,
     limit: usize,
@@ -65,10 +66,10 @@ impl OverviewTab {
             namespaces: None,
             usage: None,
             workloads: Vec::new(),
+            storage: None,
             events: None,
             warnings_only: true,
-            selected_namespaces: Vec::new(),
-            picker: None,
+            stale: true,
             query: Query::Any,
             limit: events::PAGE,
             scroll: ScrollHandle::new(),
@@ -77,7 +78,29 @@ impl OverviewTab {
         }
     }
 
-    pub fn refresh(&mut self, status: &Status, runtime: &Handle, cx: &mut Context<Self>) {
+    pub(super) fn invalidate(&mut self) {
+        if let Some((worker, _)) = self.request.take() {
+            worker.abort();
+        }
+        self.stale = true;
+        for workload in &mut self.workloads {
+            workload.counts = None;
+        }
+        self.events = None;
+        self.storage = None;
+        self.updated = None;
+        self.limit = events::PAGE;
+        self.scroll.set_offset(Default::default());
+    }
+
+    pub fn refresh(
+        &mut self,
+        page: Overview,
+        status: &Status,
+        namespace: Option<String>,
+        runtime: &Handle,
+        cx: &mut Context<Self>,
+    ) {
         if self.request.is_some() {
             return;
         }
@@ -92,9 +115,15 @@ impl OverviewTab {
                 return;
             }
         };
+        self.stale = false;
         self.status = None;
+        if page == Overview::Storage {
+            self.storage = Some(storage::Storage::new(namespace.clone()));
+            self.events = None;
+        }
         let (send, mut receive) = mpsc::channel(16);
-        let worker = runtime.spawn(async move { session.overview(send).await });
+        let worker =
+            runtime.spawn(async move { session.overview(page, namespace.as_deref(), send).await });
         let abort = worker.abort_handle();
         let task = cx.spawn(async move |this, cx| {
             while let Some(update) = receive.recv().await {
@@ -154,6 +183,27 @@ impl OverviewTab {
                     row.counts = Some(result);
                 }
             }
+            Update::Claims(kind, mut result) => {
+                if let Ok(data) = &mut result {
+                    super::workspace::sort_counts(&mut data.counts);
+                }
+                if let Some(storage) = &mut self.storage {
+                    storage.set_claims(kind, result);
+                }
+            }
+            Update::Volumes(kind, mut result) => {
+                if let Ok(data) = &mut result {
+                    super::workspace::sort_counts(&mut data.counts);
+                }
+                if let Some(storage) = &mut self.storage {
+                    storage.volumes = Some((kind, result));
+                }
+            }
+            Update::Classes(kind, result) => {
+                if let Some(storage) = &mut self.storage {
+                    storage.classes = Some((kind, result));
+                }
+            }
             Update::Events(result) => self.events = Some(result),
         }
     }
@@ -187,26 +237,20 @@ impl Render for OverviewTab {
             .track_scroll(&self.scroll)
             .p_3()
             .text_sm()
-            .text_color(colors.text)
-            .on_key_down(cx.listener(|tab, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && tab.picker.is_some() {
-                    super::filters::NamespaceFilter::dismiss_picker(tab, window, cx);
-                    cx.stop_propagation();
-                }
-            }));
+            .text_color(colors.text);
         if let Some(message) = self.status {
             return body.child(lang.get(message));
         }
-        body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
+        let content = div().flex().flex_col().gap_3();
+        let content = if let Some(storage) = &self.storage {
+            storage.cards(content, self.updated(lang), &colors, lang, cx)
+        } else {
+            content
                 .child(self.info(&colors, lang))
                 .child(self.gauges(&colors, lang, cx))
                 .child(self.workloads(&colors, lang, cx))
-                .child(self.events(&colors, lang, cx)),
-        )
+        };
+        body.child(content.child(self.events(&colors, lang, cx)))
     }
 }
 
