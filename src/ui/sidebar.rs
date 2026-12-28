@@ -248,7 +248,7 @@ impl Opsman {
                 }
                 Status::Connected(session) => {
                     let resources = session.resources();
-                    let folders = session.folders();
+                    let folders = &branch.folders;
                     for (position, &kind) in resources.iter().enumerate() {
                         let last = folders.is_empty() && position + 1 == resources.len();
                         tree = tree.child(
@@ -258,8 +258,7 @@ impl Opsman {
                                 .child(self.resource_row(index, kind, lang, cx).aria_level(2)),
                         );
                     }
-                    for (position, folder) in folders.iter().enumerate() {
-                        let expanded = branch.expanded_folders.contains(folder.id);
+                    for (position, &(folder, expanded)) in folders.iter().enumerate() {
                         let title = lang.get(folder.label);
                         let toggle = row(colors, (folder.id, index), title.to_owned())
                             .aria_level(2)
@@ -271,10 +270,8 @@ impl Opsman {
                             .child(folder_icon(colors))
                             .child(div().min_w_0().truncate().child(title))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let open = &mut this.branches[index].expanded_folders;
-                                if !open.remove(folder.id) {
-                                    open.insert(folder.id);
-                                }
+                                let (_, open) = &mut this.branches[index].folders[position];
+                                *open = !*open;
                                 cx.notify();
                             }));
                         tree = tree.child(

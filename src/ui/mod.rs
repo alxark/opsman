@@ -12,10 +12,7 @@ mod theme;
 mod workspace;
 mod yaml;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
     Bounds, Context, DragMoveEvent, Empty, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, Menu,
@@ -26,7 +23,7 @@ use gpui_platform::application;
 use tokio::{runtime::Handle, task::JoinHandle};
 
 use crate::config::{self, Layout, Setting, Settings, Theme};
-use crate::core::{Connection, Registry, RequestTracker, Session};
+use crate::core::{Connection, Registry, RequestTracker, ResourceFolder, Session};
 use crate::i18n::{self, Language, Text};
 use status_bar::StatusBar;
 use tabs::Tabs;
@@ -206,8 +203,14 @@ struct Branch {
     subtype: Option<String>,
     namespaces: Option<Vec<String>>,
     expanded: bool,
-    expanded_folders: HashSet<&'static str>,
+    folders: Vec<(&'static ResourceFolder, bool)>,
     status: Status,
+}
+
+fn collapsed_folders(
+    folders: &'static [ResourceFolder],
+) -> impl Iterator<Item = (&'static ResourceFolder, bool)> {
+    folders.iter().map(|folder| (folder, false))
 }
 
 fn header(colors: &Palette) -> gpui::Div {
@@ -297,7 +300,7 @@ impl Opsman {
                                 subtype: None,
                                 namespaces: None,
                                 expanded: false,
-                                expanded_folders: HashSet::new(),
+                                folders: Vec::new(),
                                 status: Status::Disconnected,
                             })
                             .collect();
@@ -357,15 +360,37 @@ impl Opsman {
             .spawn(async move { provider.connect(requests).await });
         cx.spawn(async move |this, cx| {
             let result = request.await.unwrap_or(Err(i18n::CONNECT_FAILED));
-            let _ = this.update(cx, |this, cx| {
-                this.branches[index].status = match result {
-                    Ok(session) => Status::Connected(session),
+            let probe = this.update(cx, |this, cx| {
+                let branch = &mut this.branches[index];
+                let mut probe = None;
+                branch.status = match result {
+                    Ok(session) => {
+                        branch.folders = collapsed_folders(session.folders()).collect();
+                        let worker = session.clone();
+                        probe = Some(
+                            this.runtime
+                                .spawn(async move { worker.optional_folders().await }),
+                        );
+                        Status::Connected(session)
+                    }
                     Err(error) => Status::Failed(error),
                 };
                 this.update_overview(index, cx);
                 this.load_active_if_needed(cx);
                 cx.notify();
+                probe
             });
+            if let Ok(Some(probe)) = probe
+                && let Ok(folders) = probe.await
+                && !folders.is_empty()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.branches[index]
+                        .folders
+                        .extend(collapsed_folders(folders));
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -649,6 +674,27 @@ fn language_menu_marks_only_the_selected_language() {
             checked
         );
     }
+}
+
+#[test]
+fn optional_folders_start_collapsed_without_resetting_other_folders() {
+    const BASE: ResourceFolder = ResourceFolder {
+        id: "workloads",
+        label: i18n::WORKLOADS,
+        overview: None,
+        kinds: &[],
+    };
+    const EXTRA: ResourceFolder = ResourceFolder {
+        id: "helm",
+        label: i18n::HELM,
+        ..BASE
+    };
+    let mut first: Vec<_> = collapsed_folders(&[BASE]).collect();
+    let second: Vec<_> = collapsed_folders(&[BASE]).collect();
+    first[0].1 = true;
+    first.extend(collapsed_folders(&[EXTRA]));
+    assert!(matches!(first.as_slice(), [(_, true), (_, false)]));
+    assert!(matches!(second.as_slice(), [(_, false)]));
 }
 
 #[test]

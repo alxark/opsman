@@ -1,3 +1,4 @@
+mod helm;
 mod logs;
 mod overview;
 mod resources;

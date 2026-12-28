@@ -169,6 +169,7 @@ pub trait Session: Send + Sync {
     ) -> Option<SummaryRequest>;
     fn resources(&self) -> &'static [ResourceKind];
     fn folders(&self) -> &'static [ResourceFolder];
+    async fn optional_folders(&self) -> &'static [ResourceFolder];
     async fn namespaces(&self) -> Result<Vec<String>>;
     async fn list(&self, kind: ResourceKind, options: &ListOptions) -> Result<ResourceTable>;
     async fn inspect(&self, query: &Inspection) -> Result<Report>;

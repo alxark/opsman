@@ -9,7 +9,7 @@ use kube::{
     core::{ObjectList, Request},
 };
 
-use super::{Cluster, api_error, storage, valid_component, valid_label, workloads};
+use super::{Cluster, api_error, helm, storage, valid_component, valid_label, workloads};
 use crate::core::{
     Cell, FilterKind, Inspection, ListOptions, Report, ResourceFolder, ResourceKind, ResourceRow,
     ResourceTable, Result, Session, SummaryRequest,
@@ -235,6 +235,14 @@ impl Session for Cluster {
         }
     }
 
+    async fn optional_folders(&self) -> &'static [ResourceFolder] {
+        if helm::has_releases(self).await {
+            &[helm::HELM]
+        } else {
+            &[]
+        }
+    }
+
     async fn namespaces(&self) -> Result<Vec<String>> {
         let api = Api::<Namespace>::all(self.client.clone());
         let mut names = self
@@ -320,6 +328,7 @@ impl Session for Cluster {
                     })
                     .collect(),
             }),
+            helm::RELEASES => helm::list(self, options).await,
             _ if storage::WITH_ATTRIBUTES.kinds.contains(&kind) => {
                 storage::list(self, kind, options).await
             }
