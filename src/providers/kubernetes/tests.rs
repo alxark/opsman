@@ -976,6 +976,115 @@ fn storage_overview_scopes_claims_and_events_and_keeps_cluster_results_independe
 }
 
 #[test]
+fn helm_discovers_and_groups_only_release_metadata_across_pages() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(
+        format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let mock = thread::spawn(move || {
+        let empty = r#"{"metadata":{},"items":[]}"#;
+        let skip = r#"{"metadata":{"continue":"next"},"items":[]}"#;
+        let first = r#"{"metadata":{"continue":"next"},"items":[
+            {"metadata":{"namespace":"z","labels":{"name":"api","version":"2"}}},
+            {"metadata":{"namespace":"a","labels":{"name":"api","version":"9","status":"deployed"}}}
+        ]}"#;
+        let last = r#"{"metadata":{},"items":[
+            {"metadata":{"namespace":"a","creationTimestamp":"2026-01-01T10:00:00Z",
+                "labels":{"name":"api","version":"10","status":"failed"}}},
+            {"metadata":{"namespace":"a","labels":{"name":"api","version":"3","status":"deployed"}}},
+            {"metadata":{"namespace":"a","labels":{"name":"bad","version":"x"}}}
+        ]}"#;
+        let denied = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":403,"message":"private"}"#;
+        for (limit, scoped, next, status, body) in [
+            (1, false, false, "403 Forbidden", denied),
+            (1, false, false, "406 Not Acceptable", "{}"),
+            (1, false, false, "200 OK", empty),
+            (1, false, false, "200 OK", skip),
+            (1, false, true, "200 OK", last),
+            (500, false, false, "200 OK", first),
+            (500, false, true, "200 OK", last),
+            (500, true, false, "200 OK", last),
+            (500, true, false, "200 OK", skip),
+            (500, true, true, "403 Forbidden", denied),
+        ] {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(&socket).lines().map(|l| l.unwrap());
+            let line = lines.next().unwrap();
+            let path = if scoped {
+                "namespaces/a/secrets"
+            } else {
+                "secrets"
+            };
+            assert!(line.starts_with(&format!("GET /api/v1/{path}?")), "{line}");
+            assert!(
+                line.contains("labelSelector=owner%3Dhelm%2Cname%2Cversion"),
+                "{line}"
+            );
+            assert!(
+                line.contains("fieldSelector=type%3Dhelm.sh%2Frelease.v1"),
+                "{line}"
+            );
+            assert!(line.contains(&format!("limit={limit}")));
+            assert_eq!(line.contains("continue=next"), next);
+            assert!(
+                lines
+                    .take_while(|l| !l.is_empty())
+                    .any(|l| l.eq_ignore_ascii_case(
+                        "accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+                    ))
+            );
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let tracker = RequestTracker::default();
+        let cluster = Cluster::new(config, tracker.for_connection("kubernetes", "test")).unwrap();
+        for _ in 0..3 {
+            assert!(cluster.optional_folders().await.is_empty());
+            assert_eq!(cluster.resources().len(), 2);
+        }
+        let [folder] = cluster.optional_folders().await else {
+            panic!("missing HELM")
+        };
+        assert_eq!(folder.id, "helm");
+        let kind = folder.kinds[0];
+        assert!(kind.namespaced);
+        let mut options = ListOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let mut table = cluster.list(kind, &options).await.unwrap();
+        assert_eq!(table.rows.len(), 1);
+        assert!(table.has_more());
+        table.reveal_buffered(1);
+        assert!(!table.has_more());
+        let row = &table.rows[0];
+        assert_eq!(
+            row.cells.iter().map(|c| c.display(En)).collect::<Vec<_>>(),
+            ["api", "a", "10", "failed"]
+        );
+        assert_eq!(row.details[0].1.display(En), "2026-01-01 10:00:00");
+        assert!(row.actions.is_empty());
+        assert_eq!(table.rows[1].cells[1].display(En), "z");
+        assert_eq!(table.rows[1].cells[3].display(En), "—");
+        options.namespace = Some("a".into());
+        assert!(!cluster.list(kind, &options).await.unwrap().has_more());
+        assert_eq!(
+            cluster.list(kind, &options).await.err(),
+            Some(i18n::FORBIDDEN)
+        );
+    });
+    mock.join().unwrap();
+}
+
+#[test]
 fn storage_discovery_scope_pagination_summaries_and_yaml() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("http://{}", server.local_addr().unwrap())
