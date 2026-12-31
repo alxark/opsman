@@ -100,6 +100,10 @@ impl Provider for Kubernetes {
         "kubernetes"
     }
 
+    fn is_cluster(&self) -> bool {
+        true
+    }
+
     fn icon(&self) -> &'static [u8] {
         include_bytes!("../../../assets/icons/kubernetes.svg")
     }

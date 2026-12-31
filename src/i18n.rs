@@ -70,6 +70,7 @@ pub const HELP_BODY: Text = Text(
     "Нажмите на имя кластера, чтобы открыть обзор, или на стрелку, чтобы раскрыть дерево. Для каждого подключения и типа ресурса открывается своя вкладка. \
      В меню «Вид → Вкладки» выберите расположение вкладок. Кнопка «Обновить» обновляет только активную вкладку. \
      Если подключиться не удалось, сверните и снова раскройте подключение.\n\n\
+     AWS: откройте профиль → EC2 → Instances. Повторный выбор обновляет список. Профили без region не отображаются. Журнал: ~/Library/Logs/Opsman/aws.log.\n\n\
      Выберите ноду, чтобы открыть сведения. В меню «Вид → Компоновка» выберите вертикальную компоновку для панели справа или горизонтальную для панели снизу.\n\n\
      Выберите неймспейс рядом с именем кластера в заголовке вкладки или вернитесь к «Все неймспейсы». Выбор действует на обзор, события, Workloads и запросы томов (PVC). Тома и классы видны для всего кластера. Открытые логи и YAML остаются привязаны к исходному объекту.\n\n\
      Таблицы Workloads и хранилища загружаются по 100 объектов. Прокрутите список вниз, чтобы загрузить следующие. Сводки Pods и хранилища учитывают всю выборку независимо от фильтров столбцов. Нажмите на строку, чтобы увидеть подробности.\n\n\
@@ -82,6 +83,7 @@ pub const HELP_BODY: Text = Text(
      Чтобы изменить размер панели или столбца, перетащите разделитель мышью или выберите его клавишей Tab и используйте стрелки. Для нижней панели сведений используйте ↑ и ↓.",
     "Click a cluster name for its overview or the arrow to expand the tree. Each connection and resource type opens in its own tab. \
      Use View → Tabs to position tabs. Refresh reloads only the active tab. Collapse and reopen to retry a failed connection.\n\n\
+     AWS: open a profile → EC2 → Instances. Select again to refresh. Profiles without a region are hidden. Log: ~/Library/Logs/Opsman/aws.log.\n\n\
      Select a node to open its details. Under View → Layout, choose Vertical for a pane on the right or Horizontal for a pane below.\n\n\
      Choose a namespace next to the cluster name in the tab header, or switch back to All namespaces. This scopes the overview, events, workloads and persistent volume claims. Volumes and classes are cluster-wide. Open logs and YAML stay linked to their original objects.\n\n\
      Workloads and Storage load up to 100 items at a time. Scroll down to load the next page. Pods and Storage summaries cover all matching resources regardless of column filters. Select a row for details.\n\n\
@@ -110,6 +112,23 @@ pub const WRITE_FAILED: Text = Text(
     "Check access to the settings file.",
 );
 pub const CONNECTIONS: Text = Text("Подключения", "Connections");
+pub const PROFILES: Text = Text("Профили", "Profiles");
+pub const ADD_PROFILE: Text = Text("Добавить профиль", "Add profile");
+pub const NOT_YET_AVAILABLE: Text = Text("Пока недоступно", "Not available yet");
+pub const HIDE_PROFILE: Text = Text("Скрывать в списке", "Hide in list");
+pub const DISPLAY_NAME: Text = Text("Отображаемое имя", "Display name");
+pub const ORIGINAL_NAME: Text = Text("Исходное имя", "Original name");
+pub const EDIT_NAME: Text = Text("Изменить имя", "Edit name");
+pub const SAVE: Text = Text("Сохранить", "Save");
+pub const CANCEL: Text = Text("Отменить", "Cancel");
+pub const ALL_HIDDEN: Text = Text(
+    "Все профили скрыты. Откройте настройки профилей ⚙.",
+    "All profiles are hidden. Open profile settings ⚙.",
+);
+pub const PROFILES_ERROR: Text = Text(
+    "Не удалось прочитать ~/.config/opsman/profiles.yaml.",
+    "Could not read ~/.config/opsman/profiles.yaml.",
+);
 pub const PANEL_WIDTH: Text = Text("Ширина панели подключений", "Connections panel width");
 pub const TABS_WIDTH: Text = Text("Ширина панели вкладок", "Tabs panel width");
 pub const COLUMN_WIDTH: Text = Text("Ширина столбца", "Column width");
@@ -360,6 +379,30 @@ pub const READY: Text = Text("Готова", "Ready");
 pub const NOT_READY: Text = Text("Не готова", "NotReady");
 pub const UNKNOWN: Text = Text("Неизвестно", "Unknown");
 pub const UNKNOWN_KIND: Text = Text("Неизвестный тип ресурса.", "Unknown resource type.");
+pub const EC2: Text = Text("EC2", "EC2");
+pub const INSTANCES: Text = Text("Instances", "Instances");
+pub const INSTANCE_ID: Text = Text("ID инстанса", "Instance ID");
+pub const INSTANCE_TYPE: Text = Text("Тип", "Instance type");
+pub const PRIVATE_IP: Text = Text("Частный IP", "Private IP");
+pub const PUBLIC_IP: Text = Text("Публичный IP", "Public IP");
+pub const STOPPING: Text = Text("Останавливается", "Stopping");
+pub const STOPPED: Text = Text("Остановлен", "Stopped");
+pub const SHUTTING_DOWN: Text = Text("Завершается", "Shutting down");
+pub const TERMINATED: Text = Text("Завершён", "Terminated");
+pub const AWS_CONFIG: Text = Text(
+    "Не удалось прочитать профили AWS.",
+    "Could not read AWS profiles.",
+);
+pub const AWS_AUTH: Text = Text(
+    "Проверьте авторизацию профиля AWS. Для SSO повторите вход вне Opsman.",
+    "Check AWS profile credentials. For SSO, sign in again outside Opsman.",
+);
+pub const AWS_TIMEOUT: Text = Text("Истекло время ожидания AWS.", "AWS request timed out.");
+pub const AWS_NETWORK: Text = Text("Нет связи с AWS.", "Could not reach AWS.");
+pub const EC2_ERROR: Text = Text(
+    "Не удалось получить список инстансов EC2.",
+    "Could not list EC2 instances.",
+);
 pub const KUBECONFIG: Text = Text(
     "Не удалось прочитать kubeconfig. Проверьте KUBECONFIG или ~/.kube/config.",
     "Could not read kubeconfig. Check KUBECONFIG or ~/.kube/config.",

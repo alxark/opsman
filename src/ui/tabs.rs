@@ -599,7 +599,7 @@ impl Opsman {
         let page = self.tabs.items.get(self.tabs.active)?;
         let (index, label) = page.label(lang);
         let branch = &self.branches[index];
-        let connection = &branch.connection.name;
+        let connection = self.connection_label(&branch.connection);
         let namespace = branch
             .subtype
             .as_deref()
@@ -608,6 +608,14 @@ impl Opsman {
         let refresh = lang.get(i18n::REFRESH);
         let colors = &self.colors;
         let object = tab.and_then(|t| t.object.as_ref());
+        let cluster = branch.connection.provider.is_cluster();
+        let folder = tab.filter(|_| !cluster).and_then(|tab| {
+            branch
+                .folders
+                .iter()
+                .find(|(f, _)| f.kinds.contains(&tab.kind))
+                .map(|(f, _)| lang.get(f.label))
+        });
         let panel = match page {
             Page::Overview { index, page, .. } => div().id((
                 match page {
@@ -627,7 +635,9 @@ impl Opsman {
             Page::Yaml { .. } => div().id("yaml-panel"),
         }
         .role(Role::TabPanel)
-        .aria_label(if object.is_some() {
+        .aria_label(if let Some(folder) = folder {
+            format!("{connection} / {folder} / {label}")
+        } else if object.is_some() || !cluster {
             format!("{connection} / {label}")
         } else {
             format!("{connection} / {namespace} / {label}")
@@ -651,12 +661,16 @@ impl Opsman {
                     .child(connection.clone()),
             )
             .when(
-                matches!(branch.status, Status::Connected(_)) && object.is_none(),
+                cluster && matches!(branch.status, Status::Connected(_)) && object.is_none(),
                 |bar| {
                     bar.child(div().text_color(colors.separator).child("/"))
                         .child(self.namespace_select(index, lang, cx))
                 },
             )
+            .when_some(folder, |bar, folder| {
+                bar.child(div().text_color(colors.separator).child("/"))
+                    .child(folder)
+            })
             .child(div().text_color(colors.separator).child("/"))
             .child(
                 div()
@@ -728,7 +742,7 @@ impl Opsman {
         for (position, page) in self.tabs.items.iter().enumerate() {
             let active = position == self.tabs.active;
             let (index, kind) = page.label(lang);
-            let connection = &self.branches[index].connection.name;
+            let connection = self.connection_label(&self.branches[index].connection);
             let title = format!("{connection} / {kind}");
             let label = div()
                 .id(("tab", position))

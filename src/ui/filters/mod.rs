@@ -184,6 +184,28 @@ pub(super) fn checkbox(
     checked: bool,
 ) -> Stateful<Div> {
     let label = label.into();
+    switch(id, colors, label.clone(), checked)
+        .justify_start()
+        .text_color(colors.text)
+        .max_w_full()
+        .gap_2()
+        .min_h(px(36.))
+        .px_2()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_ellipsis_middle()
+                .child(label),
+        )
+}
+
+pub(super) fn switch(
+    id: impl Into<gpui::ElementId>,
+    colors: &Palette,
+    label: impl Into<gpui::SharedString>,
+    checked: bool,
+) -> Stateful<Div> {
     let (off, on) = (colors.switch_off, colors.switch_on);
     let slide = SpringAnimation::new(SpringConfig::new(900., 60., 1.)).to(checked);
     let track = div()
@@ -204,27 +226,14 @@ pub(super) fn checkbox(
                     .shadow_sm(),
             )
         });
-    button(id, colors, label.clone())
+    button(id, colors, label)
         .role(Role::Switch)
         .aria_toggled(if checked {
             Toggled::True
         } else {
             Toggled::False
         })
-        .justify_start()
-        .text_color(colors.text)
-        .max_w_full()
-        .gap_2()
-        .min_h(px(36.))
-        .px_2()
         .child(track)
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_ellipsis_middle()
-                .child(label),
-        )
 }
 
 impl Opsman {

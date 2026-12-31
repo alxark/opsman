@@ -2,6 +2,7 @@ mod details;
 mod filters;
 mod logs;
 mod overview;
+mod profiles;
 mod scrollbar;
 mod settings;
 mod sidebar;
@@ -271,6 +272,7 @@ struct Opsman {
     requests: RequestTracker,
     runtime: Handle,
     branches: Vec<Branch>,
+    profiles: config::Profiles,
     messages: Vec<Text>,
     tabs: Tabs,
     sidebar_width: Pixels,
@@ -292,6 +294,10 @@ impl Opsman {
                 match registry {
                     Ok(registry) => {
                         this.messages = registry.errors;
+                        match config::Profiles::load() {
+                            Ok(profiles) => this.profiles = profiles,
+                            Err(_) => this.messages.push(i18n::PROFILES_ERROR),
+                        }
                         this.branches = registry
                             .connections
                             .into_iter()
@@ -332,6 +338,7 @@ impl Opsman {
             requests,
             runtime,
             branches: Vec::new(),
+            profiles: config::Profiles::default(),
             messages: vec![i18n::LOADING],
             tabs: Tabs::default(),
             sidebar_width: px(280.0),
@@ -566,6 +573,7 @@ pub fn run(runtime: Handle, discovery: JoinHandle<Registry>, settings: Settings)
                 KeyBinding::new("cmd-,", OpenSettings, None),
                 KeyBinding::new("cmd-w", CloseTab, None),
                 KeyBinding::new("cmd-w", CloseWindow, Some("SettingsWindow")),
+                KeyBinding::new("cmd-w", CloseWindow, Some("ProfilesWindow")),
                 KeyBinding::new("cmd-shift-w", CloseWindow, None),
             ]);
             apply_settings(settings, cx);
