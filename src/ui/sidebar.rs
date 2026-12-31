@@ -146,8 +146,15 @@ impl Opsman {
                     .map(|message| div().p_2().child(lang.get(*message))),
             );
 
+        let mut visible = false;
         for (index, branch) in self.branches.iter().enumerate() {
             let connection = &branch.connection;
+            if self.profile_hidden(connection) {
+                continue;
+            }
+            visible = true;
+            let display = self.connection_label(connection);
+            let cluster = connection.provider.is_cluster();
             let selected = self.tabs.overview_active(index, Overview::Cluster);
             let expanded = branch.expanded;
             let toggle = lang.get(if expanded {
@@ -164,7 +171,7 @@ impl Opsman {
                         super::filters::button(
                             ("expand", index),
                             colors,
-                            format!("{toggle} {}", connection.name),
+                            format!("{toggle} {display}"),
                         )
                         .aria_expanded(expanded)
                         .flex_none()
@@ -180,8 +187,8 @@ impl Opsman {
                             colors,
                             (connection.provider.id(), index),
                             match &branch.subtype {
-                                Some(namespace) => format!("{} [{namespace}]", connection.name),
-                                None => connection.name.clone(),
+                                Some(namespace) => format!("{display} [{namespace}]"),
+                                None => display.clone(),
                             },
                         )
                         .aria_level(1)
@@ -205,7 +212,7 @@ impl Opsman {
                                 .min_w_0()
                                 .truncate()
                                 .text_ellipsis_middle()
-                                .child(connection.name.clone()),
+                                .child(display),
                         )
                         .when_some(branch.subtype.as_deref(), |row, namespace| {
                             row.child(
@@ -222,7 +229,11 @@ impl Opsman {
                         })
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.open_overview(index, Overview::Cluster, window, cx)
+                                if cluster {
+                                    this.open_overview(index, Overview::Cluster, window, cx)
+                                } else {
+                                    this.set_expanded(index, !expanded, cx)
+                                }
                             },
                         )),
                     ),
@@ -325,6 +336,14 @@ impl Opsman {
             }
         }
 
+        if !visible && !self.branches.is_empty() {
+            tree = tree.child(
+                div()
+                    .p_2()
+                    .text_color(colors.muted)
+                    .child(lang.get(i18n::ALL_HIDDEN)),
+            );
+        }
         div()
             .w(width)
             .flex_none()
@@ -336,7 +355,25 @@ impl Opsman {
             .child(
                 header(colors)
                     .h(px(48.0))
-                    .child(lang.get(i18n::CONNECTIONS)),
+                    .px_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(lang.get(i18n::CONNECTIONS)),
+                    )
+                    .child(
+                        super::filters::button("profiles", colors, lang.get(i18n::PROFILES))
+                            .flex_none()
+                            .size(px(32.))
+                            .text_lg()
+                            .child("⚙")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let owner = cx.weak_entity();
+                                cx.defer(move |cx| super::profiles::open(owner, cx));
+                            })),
+                    ),
             )
             .child(tree)
     }

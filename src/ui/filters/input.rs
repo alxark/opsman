@@ -13,7 +13,7 @@ pub(in crate::ui) struct Changed;
 pub(in crate::ui) struct Input {
     label: Text,
     hint: Text,
-    pub(super) focus: FocusHandle,
+    pub(in crate::ui) focus: FocusHandle,
     pub text: String,
     anchor: usize,
     caret: usize,
@@ -46,6 +46,12 @@ impl Input {
             marked: None,
             layout: None,
         }
+    }
+
+    pub fn with_selected_text(mut self, text: String) -> Self {
+        self.caret = text.len();
+        self.text = text;
+        self
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {

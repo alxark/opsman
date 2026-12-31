@@ -148,9 +148,15 @@ impl Cell {
 
 #[async_trait]
 pub trait Provider: Send + Sync {
+    fn is_cluster(&self) -> bool {
+        false
+    }
     fn id(&self) -> &'static str;
     fn icon(&self) -> &'static [u8];
     fn connections(&self) -> Vec<String>;
+    fn profile_name<'a>(&'a self, connection: &'a str) -> &'a str {
+        connection
+    }
     async fn connect(&self, requests: ConnectionRequests) -> Result<Arc<dyn Session>>;
 }
 

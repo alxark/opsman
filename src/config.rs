@@ -1,3 +1,6 @@
+mod profiles;
+pub use profiles::{ProfileChange, Profiles};
+
 use std::{
     env, fs,
     io::{self, ErrorKind, Write},
